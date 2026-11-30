@@ -264,6 +264,81 @@ if (!function_exists('get_req_token')) {
     }
 }
 
+// =========================================================================
+// GERBANG MAINTENANCE MODE RESMI PELANGGAN (SELARAS login.php & User.php)
+// =========================================================================
+if (!function_exists('is_maintenance_mode_active')) {
+    function is_maintenance_mode_active($cfg = null)
+    {
+        if (!is_array($cfg)) {
+            $cfg = $GLOBALS['config'] ?? [];
+        }
+        $val = strtolower(trim((string) ($cfg['maintenance_mode'] ?? '0')));
+        return ($val !== '' && $val !== '0' && $val !== 'no' && $val !== 'false');
+    }
+}
+
+if (!function_exists('is_maintenance_force_logout')) {
+    function is_maintenance_force_logout($cfg = null)
+    {
+        if (!is_array($cfg)) {
+            $cfg = $GLOBALS['config'] ?? [];
+        }
+        $val = strtolower(trim((string) ($cfg['maintenance_mode_logout'] ?? '0')));
+        return ($val !== '' && $val !== '0' && $val !== 'no' && $val !== 'false');
+    }
+}
+
+if (!function_exists('get_maintenance_payload')) {
+    function get_maintenance_payload($cfg = null)
+    {
+        if (!is_array($cfg)) {
+            $cfg = $GLOBALS['config'] ?? [];
+        }
+        $comp_name    = !empty($cfg['CompanyName']) ? (string) $cfg['CompanyName'] : 'PHPNuxBill';
+        $maint_date   = trim((string) ($cfg['maintenance_date'] ?? ''));
+        $force_logout = is_maintenance_force_logout($cfg);
+        $logo_url     = function_exists('get_server_logo_url') ? get_server_logo_url() : '';
+
+        return [
+            'maintenance'             => true,
+            'maintenance_mode'        => true,
+            'force_logout'            => $force_logout,
+            'maintenance_mode_logout' => $force_logout,
+            'maintenance_date'        => $maint_date,
+            'company_name'            => $comp_name,
+            'company_phone'           => trim((string) ($cfg['phone'] ?? '')),
+            'logo_url'                => $logo_url
+        ];
+    }
+}
+
+if (!function_exists('enforce_customer_maintenance_gate')) {
+    function enforce_customer_maintenance_gate($force_session_cleanup = true)
+    {
+        global $config;
+        $cfg = is_array($config ?? null) ? $config : ($GLOBALS['config'] ?? []);
+        if (!is_maintenance_mode_active($cfg)) {
+            return;
+        }
+        if ($force_session_cleanup && is_maintenance_force_logout($cfg)) {
+            unset($_SESSION['uid']);
+            if (class_exists('User') && method_exists('User', 'removeCookie')) {
+                try {
+                    @User::removeCookie();
+                } catch (Throwable $e) {
+                }
+            }
+        }
+        $is_en = (strtolower(trim((string) ($_SERVER['HTTP_X_APP_LANG'] ?? ($_REQUEST['lang'] ?? '')))) === 'en');
+        $msg   = $is_en
+            ? 'Site is temporarily unavailable. Scheduled maintenance is currently in progress. Please check back soon.'
+            : 'Sistem sedang dalam pemeliharaan terjadwal. Silakan coba kembali beberapa saat lagi.';
+
+        api_out(false, $msg, get_maintenance_payload($cfg), 503);
+    }
+}
+
 if (!function_exists('require_admin_session')) {
     function require_admin_session($secret, $allowed_roles = [])
     {
@@ -326,6 +401,9 @@ if (!function_exists('require_admin_session')) {
 if (!function_exists('require_customer_session')) {
     function require_customer_session($secret)
     {
+        // Terapkan gerbang Maintenance Mode resmi sebelum seluruh endpoint Portal Pelanggan (HTTP 503 JSON)
+        enforce_customer_maintenance_gate(true);
+
         $finalize_cust = function ($cust) {
             $_SESSION['uid'] = $cust['id'];
             $GLOBALS['user'] = $cust;
