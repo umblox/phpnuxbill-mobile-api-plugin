@@ -57,7 +57,7 @@ if (!function_exists('admin_resolve_photo_url')) {
 switch ($action) {
 
     // =========================================================================
-    // 1. AUTH ADMIN & CUSTOMER (Sesuai system/controllers/admin.php)
+    // 1. AUTH ADMIN & CUSTOMER (Sesuai system/controllers/admin.php & login.php)
     // =========================================================================
     case 'auth':
     case 'admin_login':
@@ -65,6 +65,11 @@ switch ($action) {
         $role     = strtolower(trim((string) (_post('role') ?: ($action === 'customer_login' ? 'customer' : 'admin'))));
         $username = trim((string) _post('username'));
         $password = (string) _post('password');
+
+        if ($role === 'customer') {
+            // Selaras system/controllers/login.php: blokir login pelanggan saat Mode Maintenance aktif (HTTP 503 JSON)
+            enforce_customer_maintenance_gate(true);
+        }
 
         if ($username === '' || $password === '') {
             api_out(false, class_exists('Lang') ? Lang::T('Invalid Username or Password') : 'Username dan Password wajib diisi.', null, 400);
@@ -88,13 +93,7 @@ switch ($action) {
             if (!empty($cust['status']) && $cust['status'] !== 'Active') {
                 api_out(false, 'Status akun Anda: ' . $cust['status'], null, 403);
             }
-            $_SESSION['uid'] = $cust['id'];
-            if (class_exists('User') && method_exists('User', 'setCookie')) {
-                try {
-                    @User::setCookie($cust['id']);
-                } catch (Throwable $e) {
-                }
-            }
+            $_SESSION['uid']  = $cust['id'];
             $cust->last_login = date('Y-m-d H:i:s');
             $cust->save();
             $token    = create_native_token('c', $cust['id'], $api_secret);
@@ -117,6 +116,7 @@ switch ($action) {
             ]);
         }
 
+        // Selaras Admin.php: seluruh level staf (SuperAdmin, Admin, Report, Agent, Sales) tetap dapat login saat Maintenance
         if (function_exists('run_hook')) {
             try {
                 @run_hook('admin_login');
@@ -133,13 +133,9 @@ switch ($action) {
         if (!empty($admin['status']) && $admin['status'] !== 'Active') {
             api_out(false, 'Akun Admin sedang dinonaktifkan (' . $admin['status'] . ').', null, 403);
         }
-        $_SESSION['aid'] = $admin['id'];
-        if (class_exists('Admin') && method_exists('Admin', 'setCookie')) {
-            try {
-                @Admin::setCookie($admin['id']);
-            } catch (Throwable $e) {
-            }
-        }
+        // Jangan panggil Admin::setCookie() saat login API native agar tidak menimpa tbl_users.login_token
+        // yang akan menendang sesi Web Browser saat single_session = yes (Admin::setCookie khusus di webview_sso)
+        $_SESSION['aid']   = $admin['id'];
         $admin->last_login = date('Y-m-d H:i:s');
         $admin->save();
         write_admin_log($admin->as_array(), $username . ' ' . (class_exists('Lang') ? Lang::T('Login Successful') : 'Login Successful'));
@@ -172,7 +168,11 @@ switch ($action) {
         $GLOBALS['MOBILE_API_OUTPUT_SENT'] = true;
         $token  = get_req_token();
         $target = trim((string) (_req('redirect') ?: (_req('target') ?: 'dashboard')));
-        if (session_status() === PHP_SESSION_ACTIVE) {
+        // Pastikan sesi PHP aktif saat diakses melalui gerbang system/api.php (yang tidak memanggil session_start)
+        if (session_status() !== PHP_SESSION_ACTIVE && !headers_sent()) {
+            @session_start();
+        }
+        if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
             @setcookie(session_name(), session_id(), 0, '/');
         }
         if (strpos($token, 'c.') === 0) {
@@ -209,12 +209,12 @@ switch ($action) {
     // =========================================================================
     case 'admin_dashboard':
     case 'dashboard_extras':
-        $admin      = require_admin_session($api_secret);
-        $user_type  = (string) ($admin['user_type'] ?: 'Admin');
-        $is_full    = in_array($user_type, ['SuperAdmin', 'Admin'], true);
+        $admin       = require_admin_session($api_secret);
+        $user_type   = (string) ($admin['user_type'] ?: 'Admin');
+        $is_full     = in_array($user_type, ['SuperAdmin', 'Admin'], true);
         $can_finance = in_array($user_type, ['SuperAdmin', 'Admin', 'Report'], true);
-        $is_agent   = ($user_type === 'Agent');
-        $is_sales   = ($user_type === 'Sales');
+        $is_agent    = ($user_type === 'Agent');
+        $is_sales    = ($user_type === 'Sales');
 
         $today       = date('Y-m-d');
         $reset_day   = max(1, min(28, (int) ($config['reset_day'] ?? 1)));
@@ -417,11 +417,13 @@ switch ($action) {
                 'photo_url' => admin_resolve_photo_url($admin)
             ],
             'feature_flags' => [
-                'enable_balance'   => ($config['enable_balance'] ?? 'yes') === 'yes',
-                'disable_voucher'  => ($config['disable_voucher'] ?? 'no') === 'yes',
-                'enable_coupons'   => ($config['enable_coupons'] ?? 'no') === 'yes',
-                'radius_enable'    => !empty($config['radius_enable']) && $config['radius_enable'] !== 'no' && $config['radius_enable'] !== '0',
-                'maintenance_mode' => !empty($config['maintenance_mode']) && $config['maintenance_mode'] !== 'no' && $config['maintenance_mode'] !== '0'
+                'enable_balance'          => ($config['enable_balance'] ?? 'yes') === 'yes',
+                'disable_voucher'         => ($config['disable_voucher'] ?? 'no') === 'yes',
+                'enable_coupons'          => ($config['enable_coupons'] ?? 'no') === 'yes',
+                'radius_enable'           => !empty($config['radius_enable']) && $config['radius_enable'] !== 'no' && $config['radius_enable'] !== '0',
+                'maintenance_mode'        => is_maintenance_mode_active($config),
+                'maintenance_mode_logout' => is_maintenance_force_logout($config),
+                'maintenance_date'        => trim((string) ($config['maintenance_date'] ?? ''))
             ],
             'enabled_widgets' => $enabled_widgets,
             'company'         => [
