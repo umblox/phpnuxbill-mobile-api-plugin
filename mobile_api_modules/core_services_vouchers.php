@@ -29,6 +29,28 @@ if (!function_exists('ensure_official_payment_notif_channel')) {
     }
 }
 
+// Helper lokal untuk memeriksa kolom aktual tbl_voucher agar kompatibel 100% dengan phpnuxbill.sql murni
+if (!function_exists('get_voucher_table_columns_map')) {
+    function get_voucher_table_columns_map()
+    {
+        static $cached_cols = null;
+        if ($cached_cols !== null) {
+            return $cached_cols;
+        }
+        $cached_cols = [];
+        try {
+            $db = ORM::get_db();
+            foreach ($db->query("SHOW COLUMNS FROM `tbl_voucher`")->fetchAll(PDO::FETCH_ASSOC) as $col) {
+                if (!empty($col['Field'])) {
+                    $cached_cols[strtolower((string) $col['Field'])] = true;
+                }
+            }
+        } catch (Throwable $e) {
+        }
+        return $cached_cols;
+    }
+}
+
 switch ($action) {
     // =========================================================================
     // 1. DAFTAR LAYANAN AKTIF / KEDALUWARSA (BEBAS N+1 QUERY)
@@ -57,8 +79,8 @@ switch ($action) {
             $q->where('routers', $router);
         }
         if ($search !== '') {
-            $like          = '%' . $search . '%';
-            $matched_cids  = [];
+            $like         = '%' . $search . '%';
+            $matched_cids = [];
             foreach ($cust_map as $cid => $c_row) {
                 if (
                     stripos((string) ($c_row['fullname'] ?? ''), $search) !== false ||
@@ -140,9 +162,8 @@ switch ($action) {
             api_out(false, class_exists('Lang') ? Lang::T('All field is required') : 'Pilih pelanggan dan paket terlebih dahulu.', null, 400);
         }
 
-        $cust = (class_exists('User') && method_exists('User', '_info'))
-            ? User::_info($id_customer)
-            : ORM::for_table('tbl_customers')->find_one($id_customer);
+        // Gunakan ORM langsung agar aksi Admin tidak terpotong maintenance_mode / status Banned di User::_info()
+        $cust = ORM::for_table('tbl_customers')->find_one($id_customer);
         if (!$cust) {
             api_out(false, class_exists('Lang') ? Lang::T('Customer not found') : 'Pelanggan tidak ditemukan.', null, 404);
         }
@@ -262,9 +283,8 @@ switch ($action) {
         }
 
         $p = ORM::for_table('tbl_plans')->find_one($d['plan_id']);
-        $c = (class_exists('User') && method_exists('User', '_info'))
-            ? User::_info($d['customer_id'])
-            : ORM::for_table('tbl_customers')->find_one($d['customer_id']);
+        // Gunakan ORM langsung agar Admin tetap bisa menghapus layanan saat Mode Maintenance aktif
+        $c = ORM::for_table('tbl_customers')->find_one($d['customer_id']);
 
         if ($p && $c && class_exists('Package') && method_exists('Package', 'getDevice')) {
             $dvc = Package::getDevice($p);
@@ -334,9 +354,8 @@ switch ($action) {
             $d->status = (strtotime($d['expiration'] . ' ' . $d['time']) > time()) ? 'on' : 'off';
         }
 
-        $customer = (class_exists('User') && method_exists('User', '_info'))
-            ? User::_info($d['customer_id'])
-            : ORM::for_table('tbl_customers')->find_one($d['customer_id']);
+        // Gunakan ORM langsung agar Admin tetap bisa mengedit layanan saat Mode Maintenance aktif
+        $customer = ORM::for_table('tbl_customers')->find_one($d['customer_id']);
 
         if ($customer && $oldPlanID !== $id_plan && class_exists('Package') && method_exists('Package', 'getDevice')) {
             $p_old = ORM::for_table('tbl_plans')->where('id', $oldPlanID)->find_one();
@@ -593,18 +612,19 @@ switch ($action) {
             api_out(false, 'Gagal memproses isi ulang saldo pelanggan.', null, 500);
         }
         break;
-        
+
     // =========================================================================
     // 5. VOUCHER HOTSPOT / PPPOE (LIST, GENERATE, DELETE & REFILL)
     // =========================================================================
     case 'admin_vouchers':
-        $admin      = require_admin_session($api_secret);
-        $router     = trim((string) _req('router'));
-        $status     = trim((string) _req('status'));
-        $plan       = (int) _req('plan');
-        $batch_name = trim((string) _req('batch_name'));
-        $search     = trim((string) _req('search'));
-        $limit      = max(20, min(300, (int) (_req('limit') ?: 150)));
+        $admin        = require_admin_session($api_secret);
+        $router       = trim((string) _req('router'));
+        $status       = trim((string) _req('status'));
+        $plan         = (int) _req('plan');
+        $batch_name   = trim((string) _req('batch_name'));
+        $search       = trim((string) _req('search'));
+        $limit        = max(20, min(300, (int) (_req('limit') ?: 150)));
+        $voucher_cols = get_voucher_table_columns_map();
 
         $plans_map = [];
         foreach (ORM::for_table('tbl_plans')->find_array() as $p) {
@@ -626,7 +646,8 @@ switch ($action) {
         if ($plan > 0) {
             $q->where('id_plan', $plan);
         }
-        if ($batch_name !== '') {
+        // Guard ketat sesuai phpnuxbill.sql asli (kolom batch_name hanya ada di server modifikasi/custom)
+        if ($batch_name !== '' && isset($voucher_cols['batch_name'])) {
             $q->where('batch_name', $batch_name);
         }
         if ($search !== '') {
@@ -656,6 +677,7 @@ switch ($action) {
 
         api_out(true, 'Daftar voucher dimuat', [
             'voucher_prefix' => $config['voucher_prefix'] ?? '',
+            'has_batch_name' => isset($voucher_cols['batch_name']),
             'vouchers'       => $vouchers
         ]);
         break;
@@ -737,26 +759,36 @@ switch ($action) {
             }
         }
 
+        // Validasi ENUM('Hotspot','PPPOE') dan kolom aktual tbl_voucher sesuai phpnuxbill.sql
+        $voucher_cols   = get_voucher_table_columns_map();
+        $has_batch_col  = isset($voucher_cols['batch_name']);
+        $has_created_at = empty($voucher_cols) || isset($voucher_cols['created_at']);
+        $has_gen_by     = empty($voucher_cols) || isset($voucher_cols['generated_by']);
+        $raw_v_type     = strtoupper(trim((string) ($p['type'] ?: $type)));
+        $safe_v_type    = ($raw_v_type === 'PPPOE') ? 'PPPOE' : 'Hotspot';
+        $now_str        = date('Y-m-d H:i:s');
+
         $created = [];
         foreach ($generated_codes as $raw_code) {
             $full_code = $prefix . $raw_code;
             if (ORM::for_table('tbl_voucher')->where('code', $full_code)->find_one()) {
                 continue;
             }
-            $v               = ORM::for_table('tbl_voucher')->create();
-            $v->type         = $p['type'] ?: $type;
-            $v->routers      = $server;
-            $v->id_plan      = $p['id'];
-            $v->code         = $full_code;
-            $v->user         = '0';
-            $v->status       = '0';
-            $v->generated_by = $admin['id'];
-            $v_cols          = $v->as_array();
-            if ($batch_name !== '' && array_key_exists('batch_name', $v_cols)) {
+            $v          = ORM::for_table('tbl_voucher')->create();
+            $v->type    = $safe_v_type;
+            $v->routers = $server;
+            $v->id_plan = $p['id'];
+            $v->code    = $full_code;
+            $v->user    = '0';
+            $v->status  = '0';
+            if ($has_gen_by) {
+                $v->generated_by = $admin['id'];
+            }
+            if ($batch_name !== '' && $has_batch_col) {
                 $v->batch_name = $batch_name;
             }
-            if (array_key_exists('created_at', $v_cols)) {
-                $v->created_at = date('Y-m-d H:i:s');
+            if ($has_created_at) {
+                $v->created_at = $now_str;
             }
             $v->save();
             $created[] = $full_code;
@@ -792,10 +824,13 @@ switch ($action) {
 
         if ($delete_used === 1) {
             if ($older_3m === 1) {
-                $time3months = strtotime('-3 months');
-                $d_list      = ORM::for_table('tbl_voucher')
+                $voucher_cols = get_voucher_table_columns_map();
+                $date_col     = isset($voucher_cols['used_date']) ? 'used_date' : 'created_at';
+                $time3months  = strtotime('-3 months');
+                $d_list       = ORM::for_table('tbl_voucher')
                     ->where('status', '1')
-                    ->where_raw("UNIX_TIMESTAMP(used_date) < $time3months")
+                    ->where_not_null($date_col)
+                    ->where_raw("UNIX_TIMESTAMP(`{$date_col}`) < ?", [$time3months])
                     ->find_many();
                 $jml = 0;
                 foreach ($d_list as $v_item) {
@@ -861,9 +896,10 @@ switch ($action) {
         @ob_end_clean();
 
         if ($ok_refill) {
-            $v1->status = '1';
-            $v1->user   = $user['username'];
-            if (array_key_exists('used_date', $v1->as_array())) {
+            $voucher_cols = get_voucher_table_columns_map();
+            $v1->status   = '1';
+            $v1->user     = $user['username'];
+            if (empty($voucher_cols) || isset($voucher_cols['used_date'])) {
                 $v1->used_date = date('Y-m-d H:i:s');
             }
             $v1->save();
