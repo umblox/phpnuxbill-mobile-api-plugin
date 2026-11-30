@@ -1,11 +1,51 @@
 <?php
 
 /**
- * PHPNuxBill Mobile API Plugin - System Settings, Staff, Notifications, DB & Tools Module
+ * PHPNuxBill Mobile API Plugin - System Settings, Staff, Notifications, Widgets, DB & Tools Module
  * Path: system/plugin/mobile_api_modules/core_settings_staff.php
  **/
 
-global $config, $_c, $admin, $ui, $UPLOAD_PATH, $CACHE_PATH, $DEVICE_PATH, $phpnux_root, $_app_stage, $api_secret;
+global $config, $_c, $admin, $ui, $UPLOAD_PATH, $CACHE_PATH, $DEVICE_PATH, $WIDGET_PATH, $phpnux_root, $_app_stage, $api_secret;
+
+if (!function_exists('resolve_phpnuxbill_widgets_dir')) {
+    /**
+     * Resolusi direktori system/widgets/ secara aman baik $WIDGET_PATH absolut (init.php) maupun relatif.
+     */
+    function resolve_phpnuxbill_widgets_dir($root_dir, $widget_path_global, $user_role = 'Admin')
+    {
+        $raw  = rtrim((string) $widget_path_global, '/\\');
+        $base = '';
+        if ($raw !== '' && is_dir($raw)) {
+            $base = $raw;
+        } elseif ($raw !== '') {
+            $joined = rtrim($root_dir, '/\\') . DIRECTORY_SEPARATOR . ltrim($raw, '/\\');
+            if (is_dir($joined)) {
+                $base = $joined;
+            }
+        }
+        if ($base === '') {
+            $base = rtrim($root_dir, '/\\') . DIRECTORY_SEPARATOR . 'system' . DIRECTORY_SEPARATOR . 'widgets';
+        }
+        if (strcasecmp(trim((string) $user_role), 'Customer') === 0) {
+            return $base . DIRECTORY_SEPARATOR . 'customer';
+        }
+        return $base;
+    }
+}
+
+if (!function_exists('normalize_widget_user_role')) {
+    function normalize_widget_user_role($raw_user)
+    {
+        $allowed = ['Admin', 'Agent', 'Sales', 'Customer'];
+        $needle  = strtolower(trim((string) $raw_user));
+        foreach ($allowed as $role) {
+            if (strtolower($role) === $needle) {
+                return $role;
+            }
+        }
+        return 'Admin';
+    }
+}
 
 switch ($action) {
     // =========================================================================
@@ -54,7 +94,7 @@ switch ($action) {
             }
             foreach (['maintenance_mode', 'maintenance_mode_logout'] as $m_key) {
                 if (isset($settings_payload[$m_key])) {
-                    $raw_m = strtolower(trim((string) $settings_payload[$m_key]));
+                    $raw_m                    = strtolower(trim((string) $settings_payload[$m_key]));
                     $settings_payload[$m_key] = in_array($raw_m, ['1', 'true', 'yes', 'on'], true) ? '1' : '0';
                 }
             }
@@ -239,6 +279,283 @@ switch ($action) {
         }
         write_admin_log($admin, 'Memperbarui template notifications.json');
         api_out(true, class_exists('Lang') ? Lang::T('Settings Saved Successfully') : 'Template notifikasi berhasil disimpan.');
+        break;
+
+    // =========================================================================
+    // 2B. MANAJEMEN WIDGETS DASBOR (tbl_widgets — SELARAS widgets.php)
+    // =========================================================================
+    case 'admin_widgets':
+        require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        $user_role = normalize_widget_user_role(_req('user') ?: 'Admin');
+        $root_dir  = !empty($phpnux_root) ? $phpnux_root : dirname(__DIR__, 3);
+        $w_dir     = resolve_phpnuxbill_widgets_dir($root_dir, $WIDGET_PATH ?? 'system/widgets', $user_role);
+
+        $available_widgets = [];
+        if (is_dir($w_dir)) {
+            foreach (scandir($w_dir) ?: [] as $file) {
+                if (pathinfo($file, PATHINFO_EXTENSION) === 'php') {
+                    $key                 = pathinfo($file, PATHINFO_FILENAME);
+                    $available_widgets[] = [
+                        'key'   => $key,
+                        'label' => ucwords(str_replace('_', ' ', $key))
+                    ];
+                }
+            }
+        }
+
+        $default_struct = ($user_role === 'Customer') ? '6,6' : '12.7,5.12';
+        $struct_key     = 'dashboard_' . $user_role;
+        $struct_val     = trim((string) ($config[$struct_key] ?? ''));
+        if ($struct_val === '') {
+            try {
+                $cfg_row = ORM::for_table('tbl_appconfig')->where('setting', $struct_key)->find_one();
+                if ($cfg_row && !empty($cfg_row['value'])) {
+                    $struct_val = trim((string) $cfg_row['value']);
+                }
+            } catch (Throwable $e) {
+            }
+        }
+        if ($struct_val === '') {
+            $struct_val = $default_struct;
+        }
+
+        $rows    = [];
+        $max_pos = 1;
+        try {
+            $raw_widgets = ORM::for_table('tbl_widgets')
+                ->where('user', $user_role)
+                ->order_by_asc('position')
+                ->order_by_asc('orders')
+                ->order_by_asc('id')
+                ->find_array();
+            foreach ($raw_widgets as $w) {
+                $pos = max(1, (int) ($w['position'] ?? 1));
+                if ($pos > $max_pos) {
+                    $max_pos = $pos;
+                }
+                $rows[] = [
+                    'id'       => (int) ($w['id'] ?? 0),
+                    'orders'   => (int) ($w['orders'] ?? 99),
+                    'position' => $pos,
+                    'user'     => (string) ($w['user'] ?? $user_role),
+                    'enabled'  => ((int) ($w['enabled'] ?? 1) === 1),
+                    'title'    => (string) ($w['title'] ?? ''),
+                    'widget'   => (string) ($w['widget'] ?? ''),
+                    'content'  => (string) ($w['content'] ?? '')
+                ];
+            }
+        } catch (Throwable $e) {
+            $rows = [];
+        }
+
+        $max_from_struct = substr_count($struct_val, '.') + substr_count($struct_val, ',') + 1;
+        if ($max_from_struct > $max_pos) {
+            $max_pos = $max_from_struct;
+        }
+        $max_pos = max(1, min(12, $max_pos));
+
+        api_out(true, 'Daftar widget dasbor dimuat', [
+            'user'                => $user_role,
+            'users'               => ['Admin', 'Agent', 'Sales', 'Customer'],
+            'dashboard_structure' => $struct_val,
+            'max_position'        => $max_pos,
+            'available_widgets'   => $available_widgets,
+            'widgets'             => $rows
+        ]);
+        break;
+
+    case 'admin_widget_save':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $id        = (int) _post('id');
+        $is_edit   = ($id > 0);
+        $user_role = normalize_widget_user_role(_post('user') ?: (_post('tipeUser') ?: 'Admin'));
+        $orders    = max(0, (int) (_post('orders') ?? 99));
+        $position  = max(1, min(12, (int) (_post('position') ?: 1)));
+        $raw_en    = strtolower(trim((string) (_post('enabled') ?? '1')));
+        $enabled   = in_array($raw_en, ['1', 'true', 'yes', 'on'], true) ? 1 : 0;
+        $title     = trim((string) _post('title'));
+        $widget    = preg_replace('/[^a-zA-Z0-9_\-]/', '', trim((string) _post('widget')));
+        $content   = (string) ($_POST['content'] ?? '');
+
+        if ($title === '') {
+            api_out(false, 'Judul widget wajib diisi.', null, 400);
+        }
+        if ($widget === '') {
+            api_out(false, 'Pilih modul widget terlebih dahulu.', null, 400);
+        }
+
+        if ($is_edit) {
+            $d = ORM::for_table('tbl_widgets')->find_one($id);
+            if (!$d) {
+                api_out(false, 'Widget tidak ditemukan.', null, 404);
+            }
+        } else {
+            $d = ORM::for_table('tbl_widgets')->create();
+        }
+
+        $d->orders   = $orders;
+        $d->position = $position;
+        $d->user     = $user_role;
+        $d->enabled  = $enabled;
+        $d->title    = substr($title, 0, 64);
+        $d->widget   = substr($widget, 0, 64);
+        $d->content  = $content;
+        $d->save();
+
+        write_admin_log($admin, ($is_edit ? 'Mengubah' : 'Menambah') . ' Widget [' . $user_role . ']: ' . $title);
+        api_out(
+            true,
+            $is_edit ? 'Widget Saved Successfully' : 'Widget Added Successfully',
+            [
+                'id'       => (int) $d->id(),
+                'orders'   => (int) $d->orders,
+                'position' => (int) $d->position,
+                'user'     => (string) $d->user,
+                'enabled'  => ((int) $d->enabled === 1),
+                'title'    => (string) $d->title,
+                'widget'   => (string) $d->widget,
+                'content'  => (string) $d->content
+            ]
+        );
+        break;
+
+    case 'admin_widget_toggle':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $id = (int) _req('id');
+        $d  = ORM::for_table('tbl_widgets')->find_one($id);
+        if (!$d) {
+            api_out(false, 'Widget tidak ditemukan.', null, 404);
+        }
+
+        $raw_en = _req('enabled');
+        if ($raw_en === '' || $raw_en === null) {
+            $next_en = ((int) $d['enabled'] === 1) ? 0 : 1;
+        } else {
+            $next_en = in_array(strtolower(trim((string) $raw_en)), ['1', 'true', 'yes', 'on'], true) ? 1 : 0;
+        }
+
+        $d->enabled = $next_en;
+        $d->save();
+
+        write_admin_log($admin, ($next_en === 1 ? 'Mengaktifkan' : 'Menonaktifkan') . ' Widget: ' . $d['title']);
+        api_out(true, 'Status widget ' . $d['title'] . ' diperbarui.', [
+            'id'      => (int) $d['id'],
+            'enabled' => ($next_en === 1)
+        ]);
+        break;
+
+    case 'admin_widget_reorder':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $items   = $_POST['items'] ?? null;
+        $updated = 0;
+
+        if (is_string($items)) {
+            $items = json_decode($items, true);
+        }
+
+        if (is_array($items) && !empty($items)) {
+            foreach ($items as $it) {
+                if (!is_array($it)) {
+                    continue;
+                }
+                $wid = (int) ($it['id'] ?? 0);
+                if ($wid <= 0) {
+                    continue;
+                }
+                $d = ORM::for_table('tbl_widgets')->find_one($wid);
+                if (!$d) {
+                    continue;
+                }
+                if (isset($it['orders'])) {
+                    $d->orders = max(0, (int) $it['orders']);
+                }
+                if (isset($it['position'])) {
+                    $d->position = max(1, min(12, (int) $it['position']));
+                }
+                $d->save();
+                $updated++;
+            }
+        } elseif (isset($_POST['id'], $_POST['orders']) && is_array($_POST['id']) && is_array($_POST['orders'])) {
+            $jml = min(count($_POST['id']), count($_POST['orders']));
+            for ($i = 0; $i < $jml; $i++) {
+                $d = ORM::for_table('tbl_widgets')->find_one((int) $_POST['id'][$i]);
+                if ($d) {
+                    $d->orders = max(0, (int) $_POST['orders'][$i]);
+                    $d->save();
+                    $updated++;
+                }
+            }
+        } else {
+            api_out(false, 'Daftar urutan widget tidak valid.', null, 400);
+        }
+
+        write_admin_log($admin, 'Memperbarui urutan ' . $updated . ' widget dasbor');
+        api_out(true, 'Widget order Saved Successfully (' . $updated . ' widget diperbarui).', [
+            'updated' => $updated
+        ]);
+        break;
+
+    case 'admin_widget_delete':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $d = ORM::for_table('tbl_widgets')->find_one((int) _req('id'));
+        if (!$d) {
+            api_out(false, 'Widget Not Found', null, 404);
+        }
+        $w_title = (string) $d['title'];
+        $d->delete();
+        write_admin_log($admin, 'Menghapus Widget: ' . $w_title);
+        api_out(true, 'Widget Deleted Successfully');
+        break;
+
+    case 'admin_widget_structure_save':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $user_role = normalize_widget_user_role(_post('user') ?: (_post('tipeUser') ?: 'Admin'));
+        $dashboard = trim((string) (_post('dashboard') ?: _post('structure')));
+        if ($dashboard === '' || !preg_match('/^[0-9.,]+$/', $dashboard)) {
+            api_out(false, 'Format struktur dashboard tidak valid (contoh: 12.7,5.12 atau 6,6).', null, 400);
+        }
+
+        $setting_key = 'dashboard_' . $user_role;
+        $d           = ORM::for_table('tbl_appconfig')->where('setting', $setting_key)->find_one();
+        if ($d) {
+            $d->value = $dashboard;
+            $d->save();
+        } else {
+            $d          = ORM::for_table('tbl_appconfig')->create();
+            $d->setting = $setting_key;
+            $d->value   = $dashboard;
+            $d->save();
+        }
+        $config[$setting_key]            = $dashboard;
+        $_c[$setting_key]                = $dashboard;
+        $GLOBALS['config'][$setting_key] = $dashboard;
+        $GLOBALS['_c'][$setting_key]     = $dashboard;
+
+        write_admin_log($admin, 'Memperbarui struktur dashboard ' . $user_role . ': ' . $dashboard);
+        api_out(true, 'Dashboard Structure Saved Successfully', [
+            'user'                => $user_role,
+            'dashboard_structure' => $dashboard
+        ]);
         break;
 
     // =========================================================================
