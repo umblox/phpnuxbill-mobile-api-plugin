@@ -132,7 +132,7 @@ switch ($action) {
     // =========================================================================
     // 1. DATA PETA KOORDINAT (PELANGGAN, ROUTER & ASET JARINGAN)
     // =========================================================================
-case 'map_all':
+    case 'map_all':
     case 'admin_map_data':
         require_admin_session($api_secret);
         ensure_custom_tables();
@@ -194,7 +194,7 @@ case 'map_all':
         };
 
         // 1. Router Server (membaca koordinat & coverage asli dari tbl_routers)
-        $routers              = [];
+        $routers               = [];
         $unmapped_router_names = [];
         foreach (ORM::for_table('tbl_routers')->find_array() as $r) {
             $rawCoord = (string) ($r['coordinates'] ?? '');
@@ -227,8 +227,8 @@ case 'map_all':
             }
         }
 
-        $customers      = [];
-        $covered_total  = 0;
+        $customers       = [];
+        $covered_total   = 0;
         $uncovered_total = 0;
 
         foreach (ORM::for_table('tbl_customers')->where_not_equal('coordinates', '')->where_not_null('coordinates')->find_array() as $c) {
@@ -389,9 +389,9 @@ case 'map_all':
             'assets'    => $assets
         ]);
         break;
-        
+
     // =========================================================================
-    // 2. MANAJEMEN KUPON PROMO (tbl_coupons)
+    // 2. MANAJEMEN KUPON PROMO (tbl_coupons — SELARAS phpnuxbill.sql)
     // =========================================================================
     case 'coupons':
     case 'admin_coupons':
@@ -448,7 +448,7 @@ case 'map_all':
         $description         = trim((string) _post('description', 'Promo Diskon Layanan'));
         $max_usage           = max(0, (int) _post('max_usage', 0));
         $min_order_amount    = max(0.0, (float) _post('min_order_amount', 0));
-        $max_discount_amount = max(0, (int) _post('max_discount_amount', 0));
+        $max_discount_amount = max(0.0, (float) _post('max_discount_amount', 0));
         $status              = (_post('status') === 'inactive') ? 'inactive' : 'active';
         $raw_start           = trim((string) (_post('start_date') ?: date('Y-m-d')));
         $raw_end             = trim((string) (_post('end_date') ?: _post('expired_date') ?: date('Y-m-d', strtotime('+30 days'))));
@@ -464,6 +464,8 @@ case 'map_all':
         if (!$start_ts || !$end_ts) {
             api_out(false, 'Format tanggal mulai / berakhir kupon tidak valid.', null, 400);
         }
+
+        $coupon_cols = get_table_columns_map('tbl_coupons');
 
         if ($id > 0) {
             $coupon = ORM::for_table('tbl_coupons')->find_one($id);
@@ -483,8 +485,13 @@ case 'map_all':
             }
             $coupon              = ORM::for_table('tbl_coupons')->create();
             $coupon->usage_count = 0;
-            $coupon->created_at  = date('Y-m-d H:i:s');
+            if (empty($coupon_cols) || isset($coupon_cols['created_at'])) {
+                $coupon->created_at = date('Y-m-d H:i:s');
+            }
         }
+
+        $start_sql = date('Y-m-d', $start_ts);
+        $end_sql   = date('Y-m-d', $end_ts);
 
         $coupon->code                = $code;
         $coupon->type                = $type;
@@ -492,15 +499,28 @@ case 'map_all':
         $coupon->description         = $description !== '' ? $description : "Diskon Kupon $code";
         $coupon->max_usage           = $max_usage;
         $coupon->min_order_amount    = $min_order_amount;
-        $coupon->max_discount_amount = $max_discount_amount > 0 ? $max_discount_amount : (int) $value;
+        $coupon->max_discount_amount = $max_discount_amount > 0 ? $max_discount_amount : $value;
         $coupon->status              = $status;
-        $coupon->start_date          = date('Y-m-d', $start_ts);
-        $coupon->end_date            = date('Y-m-d', $end_ts);
-        $coupon->expired_date        = date('Y-m-d', $end_ts);
-        if ($id > 0) {
+
+        // Patuhi skema asli phpnuxbill.sql (start_date & end_date); kolom legacy expired_date hanya ditulis jika benar-benar ada
+        if (empty($coupon_cols) || isset($coupon_cols['start_date'])) {
+            $coupon->start_date = $start_sql;
+        }
+        if (empty($coupon_cols) || isset($coupon_cols['end_date'])) {
+            $coupon->end_date = $end_sql;
+        }
+        if (isset($coupon_cols['expired_date'])) {
+            $coupon->expired_date = $end_sql;
+        }
+        if ($id > 0 && (empty($coupon_cols) || isset($coupon_cols['updated_at']))) {
             $coupon->updated_at = date('Y-m-d H:i:s');
         }
         $coupon->save();
+
+        $saved_arr = $coupon->as_array();
+        if (empty($saved_arr['expired_date'])) {
+            $saved_arr['expired_date'] = $saved_arr['end_date'] ?? $end_sql;
+        }
 
         write_admin_log($admin, ($id > 0 ? 'Mengubah' : 'Menambah') . ' Kupon Promo: ' . $code);
         api_out(
@@ -508,7 +528,7 @@ case 'map_all':
             class_exists('Lang')
                 ? Lang::T($id > 0 ? 'Coupon has been updated successfully' : 'Coupon has been added successfully')
                 : ('Kupon ' . $code . ' berhasil disimpan.'),
-            $coupon->as_array()
+            $saved_arr
         );
         break;
 
@@ -519,18 +539,26 @@ case 'map_all':
         }
         ensure_custom_tables();
 
-        $id     = (int) (_req('id') ?: _req('coupon_id'));
-        $status = (_req('status') === 'inactive') ? 'inactive' : 'active';
-        $coupon = ORM::for_table('tbl_coupons')->find_one($id);
+        $id          = (int) (_req('id') ?: _req('coupon_id'));
+        $status      = (_req('status') === 'inactive') ? 'inactive' : 'active';
+        $coupon      = ORM::for_table('tbl_coupons')->find_one($id);
+        $coupon_cols = get_table_columns_map('tbl_coupons');
         if (!$coupon) {
             api_out(false, class_exists('Lang') ? Lang::T('Coupon not found.') : 'Kupon tidak ditemukan.', null, 404);
         }
-        $coupon->status     = $status;
-        $coupon->updated_at = date('Y-m-d H:i:s');
+        $coupon->status = $status;
+        if (empty($coupon_cols) || isset($coupon_cols['updated_at'])) {
+            $coupon->updated_at = date('Y-m-d H:i:s');
+        }
         $coupon->save();
 
+        $saved_arr = $coupon->as_array();
+        if (empty($saved_arr['expired_date']) && !empty($saved_arr['end_date'])) {
+            $saved_arr['expired_date'] = $saved_arr['end_date'];
+        }
+
         write_admin_log($admin, 'Mengubah status kupon ' . $coupon['code'] . ' menjadi ' . $status);
-        api_out(true, class_exists('Lang') ? Lang::T('Coupon status updated successfully.') : 'Status kupon berhasil diperbarui.', $coupon->as_array());
+        api_out(true, class_exists('Lang') ? Lang::T('Coupon status updated successfully.') : 'Status kupon berhasil diperbarui.', $saved_arr);
         break;
 
     case 'admin_coupon_delete':
@@ -563,7 +591,7 @@ case 'map_all':
     // =========================================================================
     // 3. MANAJEMEN ASET JARINGAN / INVENTARIS (tbl_assets)
     // =========================================================================
-case 'assets':
+    case 'assets':
     case 'admin_assets':
         require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
         ensure_custom_tables();
@@ -589,11 +617,11 @@ case 'assets':
                 ->find_array();
 
             foreach ($rows as $r) {
-                $costVal = (float) ($r['purchase_cost'] ?? 0);
+                $costVal    = (float) ($r['purchase_cost'] ?? 0);
                 $total_val += $costVal;
-                $latStr = (isset($r['latitude']) && $r['latitude'] !== '' && $r['latitude'] !== null) ? (string) $r['latitude'] : '';
-                $lngStr = (isset($r['longitude']) && $r['longitude'] !== '' && $r['longitude'] !== null) ? (string) $r['longitude'] : '';
-                $coords = ($latStr !== '' && $lngStr !== '') ? ($latStr . ', ' . $lngStr) : '';
+                $latStr     = (isset($r['latitude']) && $r['latitude'] !== '' && $r['latitude'] !== null) ? (string) $r['latitude'] : '';
+                $lngStr     = (isset($r['longitude']) && $r['longitude'] !== '' && $r['longitude'] !== null) ? (string) $r['longitude'] : '';
+                $coords     = ($latStr !== '' && $lngStr !== '') ? ($latStr . ', ' . $lngStr) : '';
 
                 $normalized[] = [
                     'id'               => (int) $r['id'],
@@ -632,7 +660,7 @@ case 'assets':
         } else {
             $rows = ORM::for_table('tbl_assets')->order_by_desc('id')->find_array();
             foreach ($rows as $r) {
-                $costVal = (float) ($r['cost'] ?? 0);
+                $costVal    = (float) ($r['cost'] ?? 0);
                 $total_val += $costVal;
                 $normalized[] = [
                     'id'               => (int) $r['id'],
@@ -735,8 +763,8 @@ case 'assets':
                 api_out(false, 'Asset Tag "' . $assetTag . '" sudah digunakan aset lain.', null, 400);
             }
 
-            $lat = trim((string) _post('latitude'));
-            $lng = trim((string) _post('longitude'));
+            $lat       = trim((string) _post('latitude'));
+            $lng       = trim((string) _post('longitude'));
             $rawCoords = trim((string) _post('coordinates'));
             if (($lat === '' || $lng === '') && $rawCoords !== '') {
                 $parts = array_values(array_filter(array_map('trim', explode(',', str_replace(';', ',', $rawCoords))), 'strlen'));
