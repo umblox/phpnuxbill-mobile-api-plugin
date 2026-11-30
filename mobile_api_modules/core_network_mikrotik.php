@@ -1,7 +1,7 @@
 <?php
 
 /**
- * PHPNuxBill Mobile API Plugin - Network, Routers, Pools & MikroTik Live Monitor Module
+ * PHPNuxBill Mobile API Plugin - Network, Routers, Pools, Port Pool, ODP & MikroTik Live Monitor Module
  * Path: system/plugin/mobile_api_modules/core_network_mikrotik.php
  **/
 
@@ -9,7 +9,7 @@ global $config, $_c, $admin, $DEVICE_PATH, $_app_stage, $phpnux_root, $api_secre
 
 switch ($action) {
     // =========================================================================
-    // 1. MANAJEMEN ROUTER & IP POOL (SELARAS DENGAN routers.php & pool.php)
+    // 1. MANAJEMEN ROUTER, IP POOL, PORT POOL & ODP (SELARAS routers.php, pool.php, odp.php)
     // =========================================================================
     case 'admin_routers':
         require_admin_session($api_secret);
@@ -95,7 +95,7 @@ switch ($action) {
 
         // Sinkronisasi nama router di seluruh tabel terkait jika nama router diubah (sesuai routers.php)
         if ($is_edit && $oldname !== '' && $name !== $oldname) {
-            foreach (['tbl_plans', 'tbl_payment_gateway', 'tbl_user_recharges', 'tbl_voucher', 'tbl_pool'] as $tbl_sync) {
+            foreach (['tbl_plans', 'tbl_payment_gateway', 'tbl_user_recharges', 'tbl_voucher', 'tbl_pool', 'tbl_port_pool'] as $tbl_sync) {
                 try {
                     $rs = ORM::for_table($tbl_sync)->where('routers', $oldname)->find_result_set();
                     $rs->set('routers', $name);
@@ -245,6 +245,251 @@ switch ($action) {
         $p->delete();
         write_admin_log($admin, 'Menghapus IP Pool: ' . $p_name);
         api_out(true, 'IP Pool ' . $p_name . ' berhasil dihapus.');
+        break;
+
+    // =========================================================================
+    // 1B. MANAJEMEN PORT POOL (tbl_port_pool — SELARAS pool.php)
+    // =========================================================================
+    case 'admin_port_pools':
+        require_admin_session($api_secret);
+        if (function_exists('run_hook')) {
+            try {
+                @run_hook('view_port');
+            } catch (Throwable $e) {
+            }
+        }
+        $search = trim((string) (_req('search') ?: _req('name')));
+        $rows   = [];
+        try {
+            $q = ORM::for_table('tbl_port_pool');
+            if ($search !== '') {
+                $like = '%' . $search . '%';
+                $q->where_raw('(port_name LIKE ? OR public_ip LIKE ? OR range_port LIKE ? OR routers LIKE ?)', [$like, $like, $like, $like]);
+            }
+            $rows = $q->order_by_desc('id')->find_array();
+        } catch (Throwable $e) {
+            $rows = [];
+        }
+        api_out(true, 'Daftar Port Pool dimuat', $rows);
+        break;
+
+    case 'admin_port_pool_save':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $id         = (int) _post('id');
+        $is_edit    = ($id > 0);
+        $port_name  = trim((string) (_post('port_name') ?: _post('name')));
+        $public_ip  = trim((string) _post('public_ip'));
+        $range_port = trim((string) (_post('range_port') ?: _post('port_range')));
+        $routers    = trim((string) _post('routers'));
+
+        if (strlen($port_name) < 3 || strlen($port_name) > 30) {
+            api_out(false, 'Name should be between 3 to 30 characters (Nama Port Pool harus 3 - 30 karakter).', null, 400);
+        }
+        if ($range_port === '' || $routers === '') {
+            api_out(false, class_exists('Lang') ? Lang::T('All field is required') : 'Rentang Port dan Router wajib diisi.', null, 400);
+        }
+
+        if ($is_edit) {
+            $d = ORM::for_table('tbl_port_pool')->find_one($id);
+            if (!$d) {
+                api_out(false, class_exists('Lang') ? Lang::T('Data Not Found') : 'Port Pool tidak ditemukan.', null, 404);
+            }
+            // Aturan asli pool.php: 1 router hanya boleh memiliki 1 rentang port
+            $dup = ORM::for_table('tbl_port_pool')
+                ->where('routers', $routers)
+                ->where_not_equal('id', $id)
+                ->find_one();
+            if ($dup) {
+                api_out(false, class_exists('Lang') ? Lang::T('Routers already have ports, each router can only have 1 port range!') : 'Router tersebut sudah memiliki Port Pool (maksimal 1 per router).', null, 400);
+            }
+            if (function_exists('run_hook')) {
+                try {
+                    @run_hook('edit_port');
+                } catch (Throwable $e) {
+                }
+            }
+        } else {
+            if (ORM::for_table('tbl_port_pool')->where('routers', $routers)->find_one()) {
+                api_out(false, class_exists('Lang') ? Lang::T('Routers already have ports, each router can only have 1 port range!') : 'Router tersebut sudah memiliki Port Pool (maksimal 1 per router).', null, 400);
+            }
+            if (function_exists('run_hook')) {
+                try {
+                    @run_hook('add_pool');
+                } catch (Throwable $e) {
+                }
+            }
+            $d = ORM::for_table('tbl_port_pool')->create();
+        }
+
+        $d->public_ip  = substr($public_ip, 0, 40);
+        $d->port_name  = substr($port_name, 0, 40);
+        $d->range_port = substr($range_port, 0, 40);
+        $d->routers    = substr($routers, 0, 40);
+        $d->save();
+
+        write_admin_log($admin, ($is_edit ? 'Mengubah' : 'Menambah') . ' Port Pool: ' . $port_name . ' (' . $routers . ')');
+        api_out(
+            true,
+            class_exists('Lang') ? Lang::T($is_edit ? 'Data Updated Successfully' : 'Data Created Successfully') : 'Port Pool berhasil disimpan.',
+            $d->as_array()
+        );
+        break;
+
+    case 'admin_port_pool_delete':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $d = ORM::for_table('tbl_port_pool')->find_one((int) _req('id'));
+        if (!$d) {
+            api_out(false, class_exists('Lang') ? Lang::T('Account Not Found') : 'Port Pool tidak ditemukan.', null, 404);
+        }
+        if (function_exists('run_hook')) {
+            try {
+                @run_hook('delete_port');
+            } catch (Throwable $e) {
+            }
+        }
+        $p_name = (string) $d['port_name'];
+        $d->delete();
+        write_admin_log($admin, 'Menghapus Port Pool: ' . $p_name);
+        api_out(true, class_exists('Lang') ? Lang::T('Data Deleted Successfully') : ('Port Pool ' . $p_name . ' berhasil dihapus.'));
+        break;
+
+    // =========================================================================
+    // 1C. MANAJEMEN ODP / OPTICAL DISTRIBUTION POINT (tbl_odps — SELARAS odp.php)
+    // =========================================================================
+    case 'admin_odps':
+        require_admin_session($api_secret);
+        if (function_exists('run_hook')) {
+            try {
+                @run_hook('view_list_odp');
+            } catch (Throwable $e) {
+            }
+        }
+        $search = trim((string) (_req('search') ?: _req('name')));
+        $rows   = [];
+        try {
+            $q = ORM::for_table('tbl_odps');
+            if ($search !== '') {
+                $like = '%' . $search . '%';
+                $q->where_raw('(name LIKE ? OR address LIKE ? OR coordinates LIKE ?)', [$like, $like, $like]);
+            }
+            $raw_rows = $q->order_by_asc('id')->find_array();
+            foreach ($raw_rows as $r) {
+                $rows[] = [
+                    'id'          => (int) ($r['id'] ?? 0),
+                    'name'        => (string) ($r['name'] ?? ''),
+                    'port_amount' => (int) ($r['port_amount'] ?? 0),
+                    'attenuation' => (float) ($r['attenuation'] ?? 0.0),
+                    'address'     => (string) ($r['address'] ?? ''),
+                    'coordinates' => (string) ($r['coordinates'] ?? ''),
+                    'coverage'    => (int) ($r['coverage'] ?? 0)
+                ];
+            }
+        } catch (Throwable $e) {
+            $rows = [];
+        }
+        api_out(true, 'Daftar ODP dimuat', $rows);
+        break;
+
+    case 'admin_odp_save':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $id          = (int) _post('id');
+        $is_edit     = ($id > 0);
+        $name        = trim((string) _post('name'));
+        $port_amount = max(0, (int) _post('port_amount'));
+        $attenuation = (float) str_replace(',', '.', trim((string) (_post('attenuation') ?: '0')));
+        $address     = trim((string) _post('address'));
+        $coordinates = trim((string) _post('coordinates'));
+        $coverage    = max(0, (int) preg_replace('/[^0-9]/', '', (string) (_post('coverage') ?: '0')));
+
+        // Selaras odp.php (5 - 15 karakter; sesuai Validator::Length($name, 16, 4))
+        if (strlen($name) < 5 || strlen($name) > 15) {
+            api_out(false, class_exists('Lang') ? Lang::T('Name should be between 5 to 15 characters') : 'Nama ODP harus 5 sampai 15 karakter.', null, 400);
+        }
+
+        if ($is_edit) {
+            $d = ORM::for_table('tbl_odps')->find_one($id);
+            if (!$d) {
+                api_out(false, class_exists('Lang') ? Lang::T('Data Not Found') : 'Data ODP tidak ditemukan.', null, 404);
+            }
+            if ((string) $d['name'] !== $name && ORM::for_table('tbl_odps')->where('name', $name)->where_not_equal('id', $id)->find_one()) {
+                api_out(false, class_exists('Lang') ? Lang::T('ODP Already Exits') : 'Nama ODP sudah terdaftar.', null, 400);
+            }
+            if (function_exists('run_hook')) {
+                try {
+                    @run_hook('edit_odp');
+                } catch (Throwable $e) {
+                }
+            }
+        } else {
+            if (ORM::for_table('tbl_odps')->where('name', $name)->find_one()) {
+                api_out(false, class_exists('Lang') ? Lang::T('ODP Already Exits') : 'Nama ODP sudah terdaftar.', null, 400);
+            }
+            if (function_exists('run_hook')) {
+                try {
+                    @run_hook('add_odp');
+                } catch (Throwable $e) {
+                }
+            }
+            $d = ORM::for_table('tbl_odps')->create();
+        }
+
+        // Pastikan seluruh kolom NOT NULL pada tbl_odps terisi aman untuk MySQL Strict Mode
+        $d->name        = substr($name, 0, 32);
+        $d->port_amount = $port_amount;
+        $d->attenuation = number_format($attenuation, 2, '.', '');
+        $d->address     = $address;
+        $d->coordinates = substr($coordinates, 0, 50);
+        $d->coverage    = $coverage;
+        $d->save();
+
+        write_admin_log($admin, ($is_edit ? 'Mengubah' : 'Menambah') . ' ODP: ' . $name);
+        api_out(
+            true,
+            class_exists('Lang') ? Lang::T($is_edit ? 'Data Updated Successfully' : 'Data Created Successfully') : ('ODP ' . $name . ' berhasil disimpan.'),
+            [
+                'id'          => (int) $d->id(),
+                'name'        => (string) $d->name,
+                'port_amount' => (int) $d->port_amount,
+                'attenuation' => (float) $d->attenuation,
+                'address'     => (string) $d->address,
+                'coordinates' => (string) $d->coordinates,
+                'coverage'    => (int) $d->coverage
+            ]
+        );
+        break;
+
+    case 'admin_odp_delete':
+        $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
+        if (strtolower((string) ($_app_stage ?? '')) === 'demo') {
+            api_out(false, 'You cannot perform this action in Demo mode', null, 403);
+        }
+
+        $d = ORM::for_table('tbl_odps')->find_one((int) _req('id'));
+        if (!$d) {
+            api_out(false, class_exists('Lang') ? Lang::T('Account Not Found') : 'Data ODP tidak ditemukan.', null, 404);
+        }
+        if (function_exists('run_hook')) {
+            try {
+                @run_hook('delete_odp');
+            } catch (Throwable $e) {
+            }
+        }
+        $o_name = (string) $d['name'];
+        $d->delete();
+        write_admin_log($admin, 'Menghapus ODP: ' . $o_name);
+        api_out(true, class_exists('Lang') ? Lang::T('Data Deleted Successfully') : ('ODP ' . $o_name . ' berhasil dihapus.'));
         break;
 
     // =========================================================================
