@@ -1,11 +1,98 @@
 <?php
 
 /**
- * PHPNuxBill Mobile API Plugin - Financial Reports, Broadcast Messages & Static Pages Module
+ * PHPNuxBill Mobile API Plugin - Financial Reports, Broadcast Messages, Message Logs & Static Pages Module
  * Path: system/plugin/mobile_api_modules/core_reports_messages.php
  **/
 
 global $config, $_c, $admin, $ui, $UPLOAD_PATH, $PAGES_PATH, $phpnux_root, $_app_stage, $api_secret;
+
+if (!function_exists('ensure_message_logs_table')) {
+    /**
+     * Memastikan tabel resmi tbl_message_logs (sesuai phpnuxbill.sql) tersedia
+     * bahkan pada instalasi PHPNuxBill lama yang belum menjalankan migrasi terbaru.
+     */
+    function ensure_message_logs_table()
+    {
+        static $checked = false;
+        if ($checked) {
+            return;
+        }
+        $checked = true;
+        try {
+            $db = ORM::get_db();
+            $db->exec("CREATE TABLE IF NOT EXISTS `tbl_message_logs` (
+                `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                `message_type` VARCHAR(50),
+                `recipient` VARCHAR(255),
+                `message_content` TEXT,
+                `status` VARCHAR(50),
+                `error_message` TEXT,
+                `sent_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci");
+        } catch (Throwable $e) {
+        }
+    }
+}
+
+if (!function_exists('get_latest_message_log_id')) {
+    function get_latest_message_log_id()
+    {
+        try {
+            $db  = ORM::get_db();
+            $val = $db->query("SELECT COALESCE(MAX(`id`), 0) FROM `tbl_message_logs`")->fetchColumn();
+            return (int) $val;
+        } catch (Throwable $e) {
+            return 0;
+        }
+    }
+}
+
+if (!function_exists('record_message_log_if_missing')) {
+    /**
+     * Mencatat log pengiriman ke tbl_message_logs apabila class Message bawaan web
+     * belum otomatis menyisipkan baris log pada pengiriman tersebut (anti-duplikat).
+     */
+    function record_message_log_if_missing($before_max_id, $message_type, $recipient, $content, $status, $error_message = '')
+    {
+        try {
+            $after_max_id = get_latest_message_log_id();
+            if ($after_max_id > (int) $before_max_id) {
+                return;
+            }
+            $log                  = ORM::for_table('tbl_message_logs')->create();
+            $log->message_type    = substr(trim((string) $message_type), 0, 50);
+            $log->recipient       = substr(trim((string) $recipient), 0, 255);
+            $log->message_content = (string) $content;
+            $log->status          = substr(trim((string) $status), 0, 50);
+            $log->error_message   = (string) $error_message;
+            $log->sent_at         = date('Y-m-d H:i:s');
+            $log->save();
+        } catch (Throwable $e) {
+        }
+    }
+}
+
+if (!function_exists('resolve_phpnuxbill_pages_dir')) {
+    /**
+     * Resolusi direktori pages/ secara aman baik saat $PAGES_PATH berupa path absolut (init.php)
+     * maupun path relatif ('pages').
+     */
+    function resolve_phpnuxbill_pages_dir($root_dir, $pages_path_global)
+    {
+        $raw = rtrim((string) $pages_path_global, '/\\');
+        if ($raw !== '' && is_dir($raw)) {
+            return $raw;
+        }
+        if ($raw !== '') {
+            $joined = rtrim($root_dir, '/\\') . DIRECTORY_SEPARATOR . ltrim($raw, '/\\');
+            if (is_dir($joined)) {
+                return $joined;
+            }
+        }
+        return rtrim($root_dir, '/\\') . DIRECTORY_SEPARATOR . 'pages';
+    }
+}
 
 switch ($action) {
     // =========================================================================
@@ -93,7 +180,7 @@ switch ($action) {
         break;
 
     // =========================================================================
-    // 2. KIRIM PESAN PERSONAL & BROADCAST MASSAL (SELARAS message.php)
+    // 2. KIRIM PESAN PERSONAL & BROADCAST MASSAL (+ LOG KE tbl_message_logs)
     // =========================================================================
     case 'admin_send_message':
         $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin', 'Agent', 'Sales']);
@@ -101,6 +188,7 @@ switch ($action) {
             api_out(false, 'You cannot perform this action in Demo mode', null, 403);
         }
         @set_time_limit(0);
+        ensure_message_logs_table();
 
         $mode        = strtolower(trim((string) (_post('mode') ?: 'single'))); // single | broadcast
         $customer_id = (int) (_post('customer_id') ?: _post('id_customer'));
@@ -164,6 +252,7 @@ switch ($action) {
         $clean_root_url = defined('APP_URL') ? preg_replace('#/system/?$#i', '', rtrim((string) APP_URL, '/')) : '';
         $has_pay_link   = (strpos($message_raw, '[[payment_link]]') !== false);
         $sent_count     = 0;
+        $failed_count   = 0;
 
         foreach ($targets as $cust) {
             $bal_num = (float) ($cust['balance'] ?? 0);
@@ -175,6 +264,7 @@ switch ($action) {
             $fmt_phone = ($raw_phone !== '' && class_exists('Lang') && method_exists('Lang', 'phoneFormat'))
                 ? Lang::phoneFormat($raw_phone)
                 : $raw_phone;
+            $cust_label = trim((string) ($cust['fullname'] ?: $cust['username']));
 
             $search_tags = [
                 '[[name]]',
@@ -189,7 +279,7 @@ switch ($action) {
                 '[[current_balance]]'
             ];
             $replace_vals = [
-                $cust['fullname'] ?: $cust['username'],
+                $cust_label,
                 $cust['username'],
                 $cust['username'],
                 $raw_phone,
@@ -221,65 +311,236 @@ switch ($action) {
             }
 
             $ok = false;
-            if (($via === 'wa' || $via === 'both' || $via === 'all') && $fmt_phone !== '' && !empty($config['wa_url'])) {
-                notify_whatsapp_customer($fmt_phone, $msg, false);
-                $ok = true;
-            }
-            if (($via === 'sms' || $via === 'all' || ($via === 'both' && !empty($config['sms_url']) && empty($config['wa_url']))) && $fmt_phone !== '' && !empty($config['sms_url'])) {
-                notify_sms_customer($fmt_phone, $msg, false);
-                $ok = true;
-            }
-            if (($via === 'email' || $via === 'all') && !empty($cust['email']) && class_exists('Message') && method_exists('Message', 'sendEmail')) {
-                try {
-                    Message::sendEmail($cust['email'], $subject, $msg, $cust['email']);
-                    $ok = true;
-                } catch (Throwable $e) {
+
+            // 2a. WhatsApp
+            if ($via === 'wa' || $via === 'both' || $via === 'all') {
+                if (!empty($config['wa_url'])) {
+                    if ($fmt_phone !== '') {
+                        $before_id = get_latest_message_log_id();
+                        $wa_err    = '';
+                        $wa_ok     = false;
+                        try {
+                            $res   = notify_whatsapp_customer($fmt_phone, $msg, false);
+                            $wa_ok = ($res !== false);
+                            if (!$wa_ok) {
+                                $wa_err = 'Gateway WhatsApp mengembalikan status gagal.';
+                            }
+                        } catch (Throwable $e) {
+                            $wa_ok  = false;
+                            $wa_err = $e->getMessage();
+                        }
+                        record_message_log_if_missing($before_id, 'WhatsApp', $fmt_phone . ' (' . $cust_label . ')', $msg, $wa_ok ? 'sent' : 'failed', $wa_err);
+                        if ($wa_ok) {
+                            $ok = true;
+                        }
+                    } elseif ($via === 'wa') {
+                        record_message_log_if_missing(get_latest_message_log_id(), 'WhatsApp', $cust['username'] . ' (' . $cust_label . ')', $msg, 'failed', 'Nomor telepon pelanggan kosong.');
+                    }
                 }
             }
+
+            // 2b. SMS
+            if ($via === 'sms' || $via === 'all' || ($via === 'both' && !empty($config['sms_url']) && empty($config['wa_url']))) {
+                if (!empty($config['sms_url'])) {
+                    if ($fmt_phone !== '') {
+                        $before_id = get_latest_message_log_id();
+                        $sms_err   = '';
+                        $sms_ok    = false;
+                        try {
+                            $res    = notify_sms_customer($fmt_phone, $msg, false);
+                            $sms_ok = ($res !== false);
+                            if (!$sms_ok) {
+                                $sms_err = 'Gateway SMS mengembalikan status gagal.';
+                            }
+                        } catch (Throwable $e) {
+                            $sms_ok  = false;
+                            $sms_err = $e->getMessage();
+                        }
+                        record_message_log_if_missing($before_id, 'SMS', $fmt_phone . ' (' . $cust_label . ')', $msg, $sms_ok ? 'sent' : 'failed', $sms_err);
+                        if ($sms_ok) {
+                            $ok = true;
+                        }
+                    } elseif ($via === 'sms') {
+                        record_message_log_if_missing(get_latest_message_log_id(), 'SMS', $cust['username'] . ' (' . $cust_label . ')', $msg, 'failed', 'Nomor telepon pelanggan kosong.');
+                    }
+                }
+            }
+
+            // 2c. Email
+            if ($via === 'email' || $via === 'all') {
+                $cust_email = trim((string) ($cust['email'] ?? ''));
+                if ($cust_email !== '' && filter_var($cust_email, FILTER_VALIDATE_EMAIL)) {
+                    $before_id = get_latest_message_log_id();
+                    $em_err    = '';
+                    $em_ok     = false;
+                    if (class_exists('Message') && method_exists('Message', 'sendEmail')) {
+                        try {
+                            $res   = Message::sendEmail($cust_email, $subject, $msg, $cust_email);
+                            $em_ok = ($res !== false);
+                            if (!$em_ok) {
+                                $em_err = 'Pengiriman SMTP / Email gagal.';
+                            }
+                        } catch (Throwable $e) {
+                            $em_ok  = false;
+                            $em_err = $e->getMessage();
+                        }
+                    } else {
+                        $em_err = 'Layanan Message::sendEmail tidak tersedia.';
+                    }
+                    record_message_log_if_missing($before_id, 'Email', $cust_email . ' (' . $cust_label . ')', '[' . $subject . '] ' . $msg, $em_ok ? 'sent' : 'failed', $em_err);
+                    if ($em_ok) {
+                        $ok = true;
+                    }
+                } elseif ($via === 'email') {
+                    record_message_log_if_missing(get_latest_message_log_id(), 'Email', $cust['username'] . ' (' . $cust_label . ')', '[' . $subject . '] ' . $msg, 'failed', 'Alamat email pelanggan kosong atau tidak valid.');
+                }
+            }
+
+            // 2d. Inbox Pelanggan
             if ($via === 'inbox' || $via === 'both' || $via === 'all') {
+                $before_id = get_latest_message_log_id();
+                $inb_err   = '';
+                $inb_ok    = false;
                 if (class_exists('Message') && method_exists('Message', 'addToInbox')) {
                     try {
-                        Message::addToInbox($cust['id'], $subject, $msg, 'Admin');
-                        $ok = true;
+                        $res    = Message::addToInbox($cust['id'], $subject, $msg, 'Admin');
+                        $inb_ok = ($res !== false);
                     } catch (Throwable $e) {
+                        $inb_ok  = false;
+                        $inb_err = $e->getMessage();
                     }
                 } else {
                     try {
                         $inb               = ORM::for_table('tbl_customers_inbox')->create();
                         $inb->customer_id  = $cust['id'];
                         $inb->date_created = date('Y-m-d H:i:s');
-                        $inb->subject      = $subject;
+                        $inb->subject      = substr($subject, 0, 64);
                         $inb->body         = nl2br($msg);
                         $inb->from         = 'Admin';
+                        $inb->admin_id     = (int) ($admin['id'] ?? 0);
                         $inb->save();
-                        $ok = true;
+                        $inb_ok = true;
                     } catch (Throwable $e) {
+                        $inb_ok  = false;
+                        $inb_err = $e->getMessage();
                     }
+                }
+                record_message_log_if_missing($before_id, 'Inbox', $cust['username'] . ' (' . $cust_label . ')', '[' . $subject . '] ' . $msg, $inb_ok ? 'sent' : 'failed', $inb_err);
+                if ($inb_ok) {
+                    $ok = true;
                 }
             }
 
             if ($ok) {
                 $sent_count++;
+            } else {
+                $failed_count++;
             }
         }
 
-        write_admin_log($admin, 'Mengirim pesan (' . strtoupper($via) . ') ke ' . $sent_count . ' pelanggan');
-        api_out(true, 'Pesan berhasil dikirim ke ' . $sent_count . ' pelanggan.', [
-            'sent_count'   => $sent_count,
-            'target_total' => count($targets)
+        write_admin_log($admin, 'Mengirim pesan (' . strtoupper($via) . ') ke ' . $sent_count . ' pelanggan (gagal: ' . $failed_count . ')');
+        api_out(
+            $sent_count > 0,
+            $sent_count > 0
+                ? ('Pesan berhasil dikirim ke ' . $sent_count . ' pelanggan' . ($failed_count > 0 ? (' (' . $failed_count . ' gagal).') : '.'))
+                : 'Gagal mengirim pesan ke tujuan. Periksa riwayat pesan untuk detail error.',
+            [
+                'sent_count'   => $sent_count,
+                'failed_count' => $failed_count,
+                'target_total' => count($targets)
+            ],
+            $sent_count > 0 ? 200 : 400
+        );
+        break;
+
+    // =========================================================================
+    // 3. RIWAYAT PENGIRIMAN PESAN (tbl_message_logs — SELARAS phpnuxbill.sql)
+    // =========================================================================
+    case 'admin_message_logs':
+    case 'message_logs':
+        require_admin_session($api_secret);
+        ensure_message_logs_table();
+
+        $type_filter   = strtolower(trim((string) (_req('message_type') ?: _req('type'))));
+        $status_filter = strtolower(trim((string) _req('status')));
+        $search        = trim((string) _req('search'));
+        $limit         = max(20, min(300, (int) (_req('limit') ?: 100)));
+
+        $q = ORM::for_table('tbl_message_logs');
+        if ($type_filter !== '' && $type_filter !== 'all') {
+            if ($type_filter === 'wa' || $type_filter === 'whatsapp') {
+                $q->where_raw("(LOWER(message_type) LIKE ? OR LOWER(message_type) = ?)", ['%whatsapp%', 'wa']);
+            } else {
+                $q->where_raw("LOWER(message_type) LIKE ?", ['%' . $type_filter . '%']);
+            }
+        }
+        if ($status_filter !== '' && $status_filter !== 'all') {
+            if ($status_filter === 'sent' || $status_filter === 'success') {
+                $q->where_raw("(LOWER(status) LIKE ? OR LOWER(status) LIKE ?)", ['%sent%', '%success%']);
+            } elseif ($status_filter === 'failed' || $status_filter === 'error') {
+                $q->where_raw("(LOWER(status) LIKE ? OR LOWER(status) LIKE ?)", ['%fail%', '%error%']);
+            } else {
+                $q->where_raw("LOWER(status) = ?", [$status_filter]);
+            }
+        }
+        if ($search !== '') {
+            $like = '%' . $search . '%';
+            $q->where_raw(
+                '(recipient LIKE ? OR message_content LIKE ? OR error_message LIKE ? OR message_type LIKE ?)',
+                [$like, $like, $like, $like]
+            );
+        }
+
+        $rows = [];
+        try {
+            $rows = $q->order_by_desc('id')->limit($limit)->find_array();
+        } catch (Throwable $e) {
+            $rows = [];
+        }
+
+        $total_all    = 0;
+        $sent_total   = 0;
+        $failed_total = 0;
+        try {
+            $db           = ORM::get_db();
+            $total_all    = (int) $db->query("SELECT COUNT(*) FROM `tbl_message_logs`")->fetchColumn();
+            $sent_total   = (int) $db->query("SELECT COUNT(*) FROM `tbl_message_logs` WHERE LOWER(status) LIKE '%sent%' OR LOWER(status) LIKE '%success%'")->fetchColumn();
+            $failed_total = (int) $db->query("SELECT COUNT(*) FROM `tbl_message_logs` WHERE LOWER(status) LIKE '%fail%' OR LOWER(status) LIKE '%error%'")->fetchColumn();
+        } catch (Throwable $e) {
+        }
+
+        $items = [];
+        foreach ($rows as $r) {
+            $items[] = [
+                'id'              => (int) ($r['id'] ?? 0),
+                'message_type'    => (string) ($r['message_type'] ?? '-'),
+                'recipient'       => (string) ($r['recipient'] ?? '-'),
+                'message_content' => (string) ($r['message_content'] ?? ''),
+                'status'          => (string) ($r['status'] ?? ''),
+                'error_message'   => (string) ($r['error_message'] ?? ''),
+                'sent_at'         => (string) ($r['sent_at'] ?? '')
+            ];
+        }
+
+        api_out(true, 'Riwayat pengiriman pesan dimuat', [
+            'summary' => [
+                'total'        => $total_all,
+                'sent_count'   => $sent_total,
+                'failed_count' => $failed_total
+            ],
+            'items' => $items
         ]);
         break;
 
     // =========================================================================
-    // 3. HALAMAN STATIS & TEMPLATE VOUCHER HTML (SELARAS pages.php)
+    // 4. HALAMAN STATIS & TEMPLATE VOUCHER HTML (SELARAS pages.php)
     // =========================================================================
     case 'pages':
     case 'admin_pages':
         require_admin_session($api_secret);
         $root_dir  = !empty($phpnux_root) ? $phpnux_root : dirname(__DIR__, 3);
-        $rel_pages = !empty($PAGES_PATH) ? $PAGES_PATH : 'pages';
-        $pages_dir = is_dir($root_dir . '/' . ltrim($rel_pages, '/\\')) ? ($root_dir . '/' . ltrim($rel_pages, '/\\')) : $rel_pages;
-        $tpl_dir   = $root_dir . '/pages_template';
+        $pages_dir = resolve_phpnuxbill_pages_dir($root_dir, $PAGES_PATH ?? 'pages');
+        $tpl_dir   = $root_dir . DIRECTORY_SEPARATOR . 'pages_template';
 
         $page_files = [];
         foreach (glob($pages_dir . '/*.html') ?: [] as $f) {
@@ -315,8 +576,7 @@ switch ($action) {
             api_out(false, 'Nama halaman tidak valid.', null, 400);
         }
         $root_dir  = !empty($phpnux_root) ? $phpnux_root : dirname(__DIR__, 3);
-        $rel_pages = !empty($PAGES_PATH) ? $PAGES_PATH : 'pages';
-        $pages_dir = is_dir($root_dir . '/' . ltrim($rel_pages, '/\\')) ? ($root_dir . '/' . ltrim($rel_pages, '/\\')) : $rel_pages;
+        $pages_dir = resolve_phpnuxbill_pages_dir($root_dir, $PAGES_PATH ?? 'pages');
         if (!is_dir($pages_dir)) {
             @mkdir($pages_dir, 0755, true);
         }
@@ -328,7 +588,7 @@ switch ($action) {
             }
         }
 
-        if (@file_put_contents($pages_dir . '/' . $name . '.html', (string) _post('content')) !== false) {
+        if (@file_put_contents($pages_dir . DIRECTORY_SEPARATOR . $name . '.html', (string) _post('content')) !== false) {
             write_admin_log($admin, 'Menyimpan halaman statis: ' . $name);
             api_out(true, 'Halaman ' . str_replace('_', ' ', $name) . ' berhasil disimpan.');
         }
