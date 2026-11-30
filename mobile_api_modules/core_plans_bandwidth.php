@@ -7,6 +7,56 @@
 
 global $config, $_c, $admin, $ui, $DEVICE_PATH, $_app_stage, $phpnux_root, $api_secret;
 
+if (!function_exists('get_plans_supported_types')) {
+    /**
+     * Membaca daftar nilai ENUM aktual kolom tbl_plans.type langsung dari database server.
+     * Pada phpnuxbill.sql murni hasilnya ketat: ['Hotspot', 'PPPOE', 'Balance'] (tanpa VPN).
+     */
+    function get_plans_supported_types()
+    {
+        static $cached = null;
+        if ($cached !== null) {
+            return $cached;
+        }
+        $types = [];
+        try {
+            $db  = ORM::get_db();
+            $row = $db->query("SHOW COLUMNS FROM `tbl_plans` LIKE 'type'")->fetch(PDO::FETCH_ASSOC);
+            if ($row && !empty($row['Type']) && preg_match_all("/'([^']+)'/", (string) $row['Type'], $m)) {
+                foreach ($m[1] as $val) {
+                    $v = trim((string) $val);
+                    if ($v !== '' && !in_array($v, $types, true)) {
+                        $types[] = $v;
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+        }
+        if (empty($types)) {
+            $types = ['Hotspot', 'PPPOE', 'Balance'];
+        }
+        $cached = $types;
+        return $cached;
+    }
+}
+
+if (!function_exists('resolve_supported_plan_type')) {
+    /**
+     * Mencocokkan input tipe paket terhadap daftar ENUM aktual tbl_plans.type (case-insensitive).
+     * Mengembalikan null jika tipe tidak ada di database server.
+     */
+    function resolve_supported_plan_type($raw_type, array $supported_types)
+    {
+        $needle = strtolower(trim((string) $raw_type));
+        foreach ($supported_types as $allowed) {
+            if (strtolower($allowed) === $needle) {
+                return $allowed;
+            }
+        }
+        return null;
+    }
+}
+
 if (!function_exists('get_phpnuxbill_burst_presets')) {
     /**
      * Mengambil daftar Burst Preset langsung dari template resmi bandwidth/add.tpl
@@ -83,20 +133,22 @@ switch ($action) {
     // 1. DAFTAR PAKET INTERNET, BANDWIDTH, ROUTERS & PAYMENT USINGS
     // =========================================================================
     case 'admin_plans':
-        $admin         = require_admin_session($api_secret);
-        $is_superadmin = ($admin['user_type'] === 'SuperAdmin');
-        $type_filter   = trim((string) _req('type'));
-        $router_filter = trim((string) (_req('routers') ?: _req('server')));
+        $admin           = require_admin_session($api_secret);
+        $is_superadmin   = ($admin['user_type'] === 'SuperAdmin');
+        $type_filter     = trim((string) _req('type'));
+        $router_filter   = trim((string) (_req('routers') ?: _req('server')));
+        $supported_types = get_plans_supported_types();
+        $supports_vpn    = (resolve_supported_plan_type('VPN', $supported_types) !== null);
 
         $bw_rows = ORM::for_table('tbl_bandwidth')->order_by_desc('id')->find_array();
         $bw_map  = [];
         foreach ($bw_rows as &$b_item) {
-            $b_item['burst_parts']     = !empty($b_item['burst']) ? explode(' ', trim((string) $b_item['burst'])) : [];
+            $b_item['burst_parts']       = !empty($b_item['burst']) ? explode(' ', trim((string) $b_item['burst'])) : [];
             $bw_map[(int) $b_item['id']] = $b_item;
         }
         unset($b_item);
 
-        // Pindai driver perangkat resmi dari system/devices/
+        // Pindai driver perangkat resmi dari system/devices/ (hilangkan MikrotikVpn bila DB tidak mendukung VPN)
         $root_dir  = !empty($phpnux_root) ? $phpnux_root : dirname(__DIR__, 3);
         $dev_dir   = !empty($DEVICE_PATH) ? $DEVICE_PATH : 'system/devices';
         $scan_dirs = [
@@ -109,6 +161,9 @@ switch ($action) {
                 foreach (scandir($s_dir) ?: [] as $file) {
                     if (pathinfo($file, PATHINFO_EXTENSION) === 'php') {
                         $dev_name = pathinfo($file, PATHINFO_FILENAME);
+                        if (!$supports_vpn && stripos($dev_name, 'vpn') !== false) {
+                            continue;
+                        }
                         if (!in_array($dev_name, $devices, true)) {
                             $devices[] = $dev_name;
                         }
@@ -120,7 +175,9 @@ switch ($action) {
             }
         }
         if (empty($devices)) {
-            $devices = ['MikrotikHotspot', 'MikrotikPppoe', 'MikrotikVpn', 'Radius', 'Dummy'];
+            $devices = $supports_vpn
+                ? ['MikrotikHotspot', 'MikrotikPppoe', 'MikrotikVpn', 'Radius', 'Dummy']
+                : ['MikrotikHotspot', 'MikrotikPppoe', 'Radius', 'Dummy'];
         }
 
         // Hitung jumlah pelanggan aktif per paket dalam 1 kueri GROUP BY
@@ -138,7 +195,13 @@ switch ($action) {
             $q->where('enabled', 1);
         }
         if ($type_filter !== '' && strtolower($type_filter) !== 'all') {
-            $q->where('type', $type_filter);
+            $resolved_filter = resolve_supported_plan_type($type_filter, $supported_types);
+            if ($resolved_filter !== null) {
+                $q->where('type', $resolved_filter);
+            } else {
+                // Tipe tidak didukung skema database -> kembalikan daftar kosong tanpa error SQL
+                $q->where_raw('1 = 0');
+            }
         }
         if ($router_filter !== '' && strtolower($router_filter) !== 'all') {
             if (strtolower($router_filter) === 'radius') {
@@ -168,7 +231,7 @@ switch ($action) {
                     $r['device'] = 'Radius';
                 } elseif ($p_type === 'PPPOE') {
                     $r['device'] = 'MikrotikPppoe';
-                } elseif ($p_type === 'VPN') {
+                } elseif ($p_type === 'VPN' && $supports_vpn) {
                     $r['device'] = 'MikrotikVpn';
                 } elseif ($p_type === 'HOTSPOT') {
                     $r['device'] = 'MikrotikHotspot';
@@ -199,25 +262,27 @@ switch ($action) {
         }
 
         api_out(true, 'Daftar paket internet & bandwidth dimuat', [
-            'is_superadmin'  => $is_superadmin,
-            'voucher_prefix' => $config['voucher_prefix'] ?? '',
-            'plans'          => $plans,
-            'usings'         => $usings,
-            'bandwidths'     => $bw_rows,
-            'rate_units'     => ['Kbps', 'Mbps'],
-            'burst_presets'  => get_phpnuxbill_burst_presets($root_dir),
-            'devices'        => $devices,
-            'plan_types'     => ['Personal', 'Business'],
-            'typebps'        => ['Unlimited', 'Limited'],
-            'limit_types'    => ['Time_Limit', 'Data_Limit', 'Both_Limit'],
-            'validity_units' => ['Mins', 'Hrs', 'Days', 'Months', 'Period'],
-            'routers'        => ORM::for_table('tbl_routers')->where('enabled', 1)->find_array(),
-            'pools'          => ORM::for_table('tbl_pool')->find_array()
+            'is_superadmin'        => $is_superadmin,
+            'voucher_prefix'       => $config['voucher_prefix'] ?? '',
+            'supported_plan_types' => $supported_types,
+            'supports_vpn'         => $supports_vpn,
+            'plans'                => $plans,
+            'usings'               => $usings,
+            'bandwidths'           => $bw_rows,
+            'rate_units'           => ['Kbps', 'Mbps'],
+            'burst_presets'        => get_phpnuxbill_burst_presets($root_dir),
+            'devices'              => $devices,
+            'plan_types'           => ['Personal', 'Business'],
+            'typebps'              => ['Unlimited', 'Limited'],
+            'limit_types'          => ['Time_Limit', 'Data_Limit', 'Both_Limit'],
+            'validity_units'       => ['Mins', 'Hrs', 'Days', 'Months', 'Period'],
+            'routers'              => ORM::for_table('tbl_routers')->where('enabled', 1)->find_array(),
+            'pools'                => ORM::for_table('tbl_pool')->find_array()
         ]);
         break;
 
     // =========================================================================
-    // 2. SIMPAN PAKET INTERNET / SALDO (SELARAS DENGAN services.php)
+    // 2. SIMPAN PAKET INTERNET / SALDO (KETAT SESUAI phpnuxbill.sql & services.php)
     // =========================================================================
     case 'admin_plan_save':
         $admin = require_admin_session($api_secret, ['SuperAdmin', 'Admin']);
@@ -225,17 +290,25 @@ switch ($action) {
             api_out(false, 'You cannot perform this action in Demo mode', null, 403);
         }
 
-        $id         = (int) _post('id');
-        $is_edit    = ($id > 0);
-        $raw_type   = trim((string) (_post('type') ?: 'Hotspot'));
-        $type_upper = strtoupper($raw_type);
-        $db_type    = ($type_upper === 'PPPOE') ? 'PPPOE' : (($type_upper === 'BALANCE') ? 'Balance' : (($type_upper === 'VPN') ? 'VPN' : 'Hotspot'));
+        $supported_types = get_plans_supported_types();
+        $id              = (int) _post('id');
+        $is_edit         = ($id > 0);
+        $raw_type        = trim((string) (_post('type') ?: 'Hotspot'));
+
+        $db_type = resolve_supported_plan_type($raw_type, $supported_types);
+        if (!$is_edit && $db_type === null) {
+            api_out(
+                false,
+                'Tipe paket "' . $raw_type . '" tidak didukung oleh skema database server (tersedia: ' . implode(', ', $supported_types) . ').',
+                null,
+                400
+            );
+        }
 
         $name      = trim((string) (_post('name_plan') ?: _post('name')));
         $price     = (float) _post('price');
         $price_old = trim((string) _post('price_old'));
-        $enabled   = (int) (_post('enabled') ?? 1);
-        $prepaid   = trim((string) (_post('prepaid') ?: ($db_type === 'PPPOE' ? 'no' : 'yes')));
+        $enabled   = ((int) (_post('enabled') ?? 1) === 0) ? 0 : 1;
 
         if ($name === '') {
             api_out(false, class_exists('Lang') ? Lang::T('All field is required') : 'Nama paket wajib diisi.', null, 400);
@@ -253,14 +326,12 @@ switch ($action) {
             if (!$d) {
                 api_out(false, class_exists('Lang') ? Lang::T('Data Not Found') : 'Paket tidak ditemukan.', null, 404);
             }
-            if (!empty($d['type'])) {
-                $exist_upper = strtoupper(trim((string) $d['type']));
-                $db_type     = ($exist_upper === 'PPPOE') ? 'PPPOE' : (($exist_upper === 'BALANCE') ? 'Balance' : (($exist_upper === 'VPN') ? 'VPN' : 'Hotspot'));
-            }
+            $exist_resolved = resolve_supported_plan_type((string) ($d['type'] ?? ''), $supported_types);
+            $db_type        = $exist_resolved ?? ($db_type ?: 'Hotspot');
         } else {
             $dup_q = ORM::for_table('tbl_plans')->where('name_plan', $name);
-            if ($db_type === 'Hotspot') {
-                $dup_q->where('type', 'Hotspot');
+            if (strcasecmp($db_type, 'Hotspot') === 0) {
+                $dup_q->where('type', $db_type);
             }
             if ($dup_q->find_one()) {
                 api_out(false, class_exists('Lang') ? Lang::T('Name Plan Already Exist') : 'Nama paket sudah terdaftar.', null, 400);
@@ -270,8 +341,12 @@ switch ($action) {
             $old     = null;
         }
 
+        $type_upper = strtoupper($db_type);
+        $raw_prep   = strtolower(trim((string) (_post('prepaid') ?: ($type_upper === 'PPPOE' ? 'no' : 'yes'))));
+        $prepaid    = ($raw_prep === 'no') ? 'no' : 'yes';
+
         // Paket Saldo (Balance)
-        if ($db_type === 'Balance') {
+        if ($type_upper === 'BALANCE') {
             if (function_exists('run_hook')) {
                 try {
                     @run_hook($is_edit ? 'edit_ppoe' : 'add_ppoe');
@@ -279,7 +354,7 @@ switch ($action) {
                 }
             }
             $d->name_plan = $name;
-            $d->price     = $price;
+            $d->price     = (string) $price;
             $d->enabled   = $enabled;
             $d->prepaid   = 'yes';
             if ($is_edit) {
@@ -290,27 +365,39 @@ switch ($action) {
                 $d->validity_unit = 'Months';
                 $d->routers       = '';
                 $d->pool          = '';
+                $d->is_radius     = 0;
+                $d->plan_expired  = 0;
+                $d->expired_date  = 20;
+                $d->plan_type     = 'Personal';
+                $d->device        = '';
             }
             $d->save();
             write_admin_log($admin, ($is_edit ? 'Mengubah' : 'Menambah') . ' Paket Saldo: ' . $name);
             api_out(true, class_exists('Lang') ? Lang::T($is_edit ? 'Data Updated Successfully' : 'Data Created Successfully') : 'Paket Saldo berhasil disimpan.', $d->as_array());
         }
 
-        // Paket Hotspot / PPPoE / VPN
-        $plan_type     = trim((string) (_post('plan_type') ?: 'Personal'));
+        // Paket Internet (Hotspot / PPPOE sesuai ENUM aktual tbl_plans)
+        $raw_plan_type = trim((string) (_post('plan_type') ?: 'Personal'));
+        $plan_type     = (strcasecmp($raw_plan_type, 'Business') === 0) ? 'Business' : 'Personal';
         $id_bw         = (int) _post('id_bw');
         $validity      = (int) _post('validity');
-        $validity_unit = trim((string) (_post('validity_unit') ?: 'Days'));
-        $raw_routers   = trim((string) _post('routers'));
-        $radius_flag   = (_post('radius') == '1' || _post('is_radius') == '1' || strtolower($raw_routers) === 'radius');
-        $pool          = trim((string) (_post('pool_name') ?: _post('pool')));
-        $plan_expired  = (int) (_post('plan_expired') ?: 0);
-        $expired_date  = (int) (_post('expired_date') ?: 20);
-        $on_login      = _post('on_login') ?? ($d['on_login'] ?? '');
-        $on_logout     = _post('on_logout') ?? ($d['on_logout'] ?? '');
 
-        $default_dev = $radius_flag ? 'Radius' : (($db_type === 'PPPOE') ? 'MikrotikPppoe' : (($db_type === 'VPN') ? 'MikrotikVpn' : 'MikrotikHotspot'));
-        $device      = trim((string) (_post('device') ?: ($d['device'] ?? $default_dev)));
+        $raw_val_unit   = trim((string) (_post('validity_unit') ?: 'Days'));
+        $valid_val_unit = ['Mins', 'Hrs', 'Days', 'Months', 'Period'];
+        $validity_unit  = in_array($raw_val_unit, $valid_val_unit, true) ? $raw_val_unit : 'Days';
+
+        $raw_routers  = trim((string) _post('routers'));
+        $radius_flag  = (_post('radius') == '1' || _post('is_radius') == '1' || strtolower($raw_routers) === 'radius');
+        $pool         = trim((string) (_post('pool_name') ?: _post('pool')));
+        $plan_expired = max(0, (int) (_post('plan_expired') ?: 0));
+        $expired_date = (int) (_post('expired_date') ?: 20);
+        $on_login     = _post('on_login') ?? ($d['on_login'] ?? '');
+        $on_logout    = _post('on_logout') ?? ($d['on_logout'] ?? '');
+
+        $default_dev = $radius_flag
+            ? 'Radius'
+            : (($type_upper === 'PPPOE') ? 'MikrotikPppoe' : (($type_upper === 'VPN') ? 'MikrotikVpn' : 'MikrotikHotspot'));
+        $device = trim((string) (_post('device') ?: ($d['device'] ?? $default_dev)));
         if ($device === '') {
             $device = $default_dev;
         }
@@ -318,7 +405,7 @@ switch ($action) {
         if ($id_bw <= 0 || $validity <= 0) {
             api_out(false, class_exists('Lang') ? Lang::T('All field is required') : 'Profil Bandwidth dan Masa Aktif wajib diisi.', null, 400);
         }
-        if (($db_type === 'PPPOE' || $db_type === 'VPN') && $pool === '') {
+        if (($type_upper === 'PPPOE' || $type_upper === 'VPN') && $pool === '' && strcasecmp($device, 'MikrotikStatic') !== 0) {
             api_out(false, class_exists('Lang') ? Lang::T('All field is required') : 'IP Pool wajib dipilih untuk paket ' . $db_type . '.', null, 400);
         }
         if (!$is_edit && !$radius_flag && $raw_routers === '') {
@@ -327,9 +414,9 @@ switch ($action) {
 
         if (function_exists('run_hook')) {
             try {
-                if ($db_type === 'Hotspot') {
+                if ($type_upper === 'HOTSPOT') {
                     @run_hook($is_edit ? 'edit_plan' : 'add_plan');
-                } elseif ($db_type === 'PPPOE') {
+                } elseif ($type_upper === 'PPPOE') {
                     @run_hook($is_edit ? 'edit_ppoe' : 'add_ppoe');
                 } else {
                     @run_hook($is_edit ? 'edit_vpn' : 'add_vpn');
@@ -340,7 +427,7 @@ switch ($action) {
 
         $d->name_plan     = $name;
         $d->id_bw         = $id_bw;
-        $d->price         = $price;
+        $d->price         = (string) $price;
         $d->plan_type     = $plan_type;
         $d->validity      = $validity;
         $d->validity_unit = $validity_unit;
@@ -353,7 +440,7 @@ switch ($action) {
             $d->plan_expired = $plan_expired;
             $d->on_login     = $on_login;
             $d->on_logout    = $on_logout;
-            if ($db_type !== 'Hotspot' && !$d['is_radius'] && $raw_routers !== '') {
+            if ($type_upper !== 'HOTSPOT' && !$d['is_radius'] && $raw_routers !== '') {
                 $d->routers = $raw_routers;
             }
         } else {
@@ -366,13 +453,17 @@ switch ($action) {
             }
         }
 
-        if ($db_type === 'Hotspot') {
-            $typebp       = trim((string) (_post('typebp') ?: 'Unlimited'));
-            $limit_type   = trim((string) (_post('limit_type') ?: 'Time_Limit'));
-            $time_limit   = (int) (_post('time_limit') ?: 0);
-            $time_unit    = trim((string) (_post('time_unit') ?: 'Hrs'));
-            $data_limit   = (float) (_post('data_limit') ?: 0);
-            $data_unit    = trim((string) (_post('data_unit') ?: 'MB'));
+        if ($type_upper === 'HOTSPOT') {
+            $raw_typebp = trim((string) (_post('typebp') ?: 'Unlimited'));
+            $typebp     = (strcasecmp($raw_typebp, 'Limited') === 0) ? 'Limited' : 'Unlimited';
+
+            $raw_lim_type = trim((string) (_post('limit_type') ?: 'Time_Limit'));
+            $limit_type   = in_array($raw_lim_type, ['Time_Limit', 'Data_Limit', 'Both_Limit'], true) ? $raw_lim_type : 'Time_Limit';
+
+            $time_limit   = max(0, (int) (_post('time_limit') ?: 0));
+            $time_unit    = (trim((string) _post('time_unit')) === 'Mins') ? 'Mins' : 'Hrs';
+            $data_limit   = max(0, (int) round((float) (_post('data_limit') ?: 0)));
+            $data_unit    = (trim((string) _post('data_unit')) === 'GB') ? 'GB' : 'MB';
             $shared_users = max(1, (int) (_post('shared_users') ?: _post('sharedusers') ?: 1));
 
             $d->typebp       = $typebp;
@@ -490,12 +581,16 @@ switch ($action) {
         }
 
         @set_time_limit(-1);
-        $sync_type = strtolower(trim((string) (_req('type') ?: 'hotspot')));
+        $supported_types = get_plans_supported_types();
+        $sync_type       = strtolower(trim((string) (_req('type') ?: 'hotspot')));
         if ($sync_type === 'all') {
             $plans = ORM::for_table('tbl_plans')->where_not_equal('type', 'Balance')->find_many();
         } else {
-            $db_type = ($sync_type === 'pppoe') ? 'PPPOE' : (($sync_type === 'vpn') ? 'VPN' : 'Hotspot');
-            $plans   = ORM::for_table('tbl_plans')->where('type', $db_type)->find_many();
+            $resolved_sync = resolve_supported_plan_type($sync_type, $supported_types);
+            if ($resolved_sync === null || strcasecmp($resolved_sync, 'Balance') === 0) {
+                api_out(false, 'Tipe sinkronisasi paket tidak didukung oleh database server.', null, 400);
+            }
+            $plans = ORM::for_table('tbl_plans')->where('type', $resolved_sync)->find_many();
         }
 
         $done_cnt = 0;
@@ -610,13 +705,16 @@ switch ($action) {
         if (strlen($name) < 1 || strlen($name) > 255) {
             $msg .= "Name should be between 1 to 255 characters\n";
         }
-        if (!is_numeric($rate_down) || (float) $rate_down <= 0 || !is_numeric($rate_up) || (float) $rate_up <= 0) {
-            $msg .= "Rate Download dan Upload wajib berupa angka lebih dari 0\n";
+        if (!is_numeric($rate_down) || (int) $rate_down <= 0 || !is_numeric($rate_up) || (int) $rate_up <= 0) {
+            $msg .= "Rate Download dan Upload wajib berupa bilangan bulat lebih dari 0\n";
         }
 
+        $rate_down_int = max(0, (int) round((float) $rate_down));
+        $rate_up_int   = max(0, (int) round((float) $rate_up));
+
         // Konversi unit rate biner sesuai bandwidth.php (1024 / 1048576)
-        $unit_rate_down = ($rate_down_unit === 'Kbps') ? ((float) $rate_down * 1024) : ((float) $rate_down * 1048576);
-        $unit_rate_up   = ($rate_up_unit === 'Kbps') ? ((float) $rate_up * 1024) : ((float) $rate_up * 1048576);
+        $unit_rate_down = ($rate_down_unit === 'Kbps') ? ($rate_down_int * 1024) : ($rate_down_int * 1048576);
+        $unit_rate_up   = ($rate_up_unit === 'Kbps') ? ($rate_up_int * 1024) : ($rate_up_int * 1048576);
 
         if ($is_edit) {
             $d = ORM::for_table('tbl_bandwidth')->find_one($id);
@@ -643,9 +741,9 @@ switch ($action) {
             $d = ORM::for_table('tbl_bandwidth')->create();
         }
         $d->name_bw        = $name;
-        $d->rate_down      = (float) $rate_down;
+        $d->rate_down      = $rate_down_int;
         $d->rate_down_unit = $rate_down_unit;
-        $d->rate_up        = (float) $rate_up;
+        $d->rate_up        = $rate_up_int;
         $d->rate_up_unit   = $rate_up_unit;
         $d->burst          = $burst;
         $d->save();
