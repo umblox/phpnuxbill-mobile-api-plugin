@@ -94,6 +94,9 @@ switch ($action) {
     // 1. AUTENTIKASI PELANGGAN
     // =========================================================================
     case 'login':
+        // Selaras system/controllers/login.php: blokir login pelanggan saat Mode Maintenance aktif (HTTP 503 JSON)
+        enforce_customer_maintenance_gate(true);
+
         $username = trim((string) _post('username'));
         $password = (string) _post('password');
         if ($username === '' || $password === '') {
@@ -132,11 +135,13 @@ switch ($action) {
     // =========================================================================
     case 'dashboard':
         $user = require_customer_session($api_secret);
-        if (class_exists('User') && method_exists('User', '_info')) {
-            $u_info = User::_info($user['id']);
-            if ($u_info) {
-                $user = $u_info;
-            }
+        // Ambil ulang data terbaru langsung via ORM (hindari User::_info() yang dapat memutus output dengan HTML/redirect)
+        $u_fresh = ORM::for_table('tbl_customers')->find_one($user['id']);
+        if ($u_fresh) {
+            $user = $u_fresh;
+        }
+        if (!empty($user['status']) && $user['status'] === 'Banned') {
+            api_out(false, (class_exists('Lang') ? Lang::T('This account status') : 'Status akun Anda') . ': ' . $user['status'], null, 403);
         }
         $recharges = [];
         if (class_exists('User') && method_exists('User', '_billing')) {
@@ -192,7 +197,7 @@ switch ($action) {
             }
         }
         unset($r_item);
-        
+
         $pg_rows = ORM::for_table('tbl_payment_gateway')
             ->where('username', $user['username'])
             ->order_by_desc('id')
@@ -746,8 +751,8 @@ switch ($action) {
         }
         $is_paid = verify_already_recharged($trx);
         if (!$was_paid_before && $is_paid && strtolower(trim((string) ($trx['routers'] ?? ''))) === 'balance') {
-        $amtFmt = class_exists('Lang') ? Lang::moneyFormat((float) $trx['price']) : (($config['currency_code'] ?? 'Rp.') . ' ' . number_format((float) $trx['price'], 0, ',', '.'));
-        notify_telegram_admin("#u{$user['username']} {$user['fullname']} #deposit #Balance\n{$trx['plan_name']}\nGateway: {$trx['gateway']}\nPrice: {$amtFmt}", true);
+            $amtFmt = class_exists('Lang') ? Lang::moneyFormat((float) $trx['price']) : (($config['currency_code'] ?? 'Rp.') . ' ' . number_format((float) $trx['price'], 0, ',', '.'));
+            notify_telegram_admin("#u{$user['username']} {$user['fullname']} #deposit #Balance\n{$trx['plan_name']}\nGateway: {$trx['gateway']}\nPrice: {$amtFmt}", true);
         }
         api_out(true, $is_paid ? (class_exists('Lang') ? Lang::T('Transaction has been paid.') : 'Pembayaran diterima!') : (class_exists('Lang') ? Lang::T('Transaction still unpaid.') : 'Menunggu pembayaran.'), [
             'paid' => $is_paid,
@@ -1034,7 +1039,7 @@ switch ($action) {
             'eligible_plans'    => $eligible_plans
         ]);
         break;
-        
+
     // =========================================================================
     // 9. BELIKAN PAKET UNTUK TEMAN (SESUAI home.php & order.php case 'send')
     // =========================================================================
