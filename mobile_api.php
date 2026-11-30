@@ -245,18 +245,36 @@ function mobile_api_config()
     ];
 
     // Kesiapan Fitur Portal Pelanggan & Pengumuman
-    $relPages        = !empty($PAGES_PATH) ? trim((string) $PAGES_PATH, '/\\') : 'pages';
-    $pagesDir        = is_dir($rootDir . DIRECTORY_SEPARATOR . $relPages)
-        ? ($rootDir . DIRECTORY_SEPARATOR . $relPages)
-        : $relPages;
+    // Catatan: $PAGES_PATH di init.php sudah berupa path absolut (misal /var/www/.../pages),
+    // sehingga tidak boleh di-trim di bagian depan (leading slash).
+    $pagesCandidates = [];
+    if (!empty($PAGES_PATH)) {
+        $rawPages = rtrim((string) $PAGES_PATH, '/\\');
+        if ($rawPages !== '' && is_dir($rawPages)) {
+            $pagesCandidates[] = $rawPages;
+        }
+        $joinedPages = $rootDir . DIRECTORY_SEPARATOR . ltrim($rawPages, '/\\');
+        if (is_dir($joinedPages) && !in_array($joinedPages, $pagesCandidates, true)) {
+            $pagesCandidates[] = $joinedPages;
+        }
+    }
+    $defaultPagesDir = $rootDir . DIRECTORY_SEPARATOR . 'pages';
+    if (is_dir($defaultPagesDir) && !in_array($defaultPagesDir, $pagesCandidates, true)) {
+        $pagesCandidates[] = $defaultPagesDir;
+    }
+
     $hasAnnouncement = false;
-    foreach (['Announcement.html', 'Announcement_Customer.html'] as $annFile) {
-        $annPath = rtrim($pagesDir, '/\\') . DIRECTORY_SEPARATOR . $annFile;
-        if (is_file($annPath)) {
-            $annContent = trim(strip_tags((string) @file_get_contents($annPath)));
-            if ($annContent !== '') {
-                $hasAnnouncement = true;
-                break;
+    foreach ($pagesCandidates as $pDir) {
+        foreach (['Announcement_Customer.html', 'Announcement.html'] as $annFile) {
+            $annPath = rtrim($pDir, '/\\') . DIRECTORY_SEPARATOR . $annFile;
+            if (is_file($annPath) && filesize($annPath) > 0) {
+                $rawHtml  = (string) @file_get_contents($annPath);
+                $plain    = trim(str_replace("\xC2\xA0", ' ', html_entity_decode(strip_tags($rawHtml), ENT_QUOTES, 'UTF-8')));
+                $hasMedia = (stripos($rawHtml, '<img') !== false || stripos($rawHtml, '<iframe') !== false);
+                if ($plain !== '' || $hasMedia) {
+                    $hasAnnouncement = true;
+                    break 2;
+                }
             }
         }
     }
