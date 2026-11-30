@@ -1,10 +1,10 @@
 <?php
 /**
- * PHPNuxBill Mobile API Plugin - Auth, WebView SSO & Role-Aware Admin Dashboard Module
+ * PHPNuxBill Mobile API Plugin - Auth, Brute-Force Protection, WebView SSO & Role-Aware Admin Dashboard Module
  * Path: system/plugin/mobile_api_modules/core_auth_dashboard.php
  */
 
-global $config, $_c, $admin, $user, $ui, $UPLOAD_PATH, $phpnux_root, $api_secret;
+global $config, $_c, $admin, $user, $ui, $UPLOAD_PATH, $CACHE_PATH, $phpnux_root, $api_secret;
 
 if (!function_exists('admin_get_root_url')) {
     function admin_get_root_url()
@@ -51,6 +51,313 @@ if (!function_exists('admin_resolve_photo_url')) {
             return $base_url . '/' . str_replace('\\', '/', $up_dir) . '/admin.default.png';
         }
         return '';
+    }
+}
+
+// =============================================================================
+// HELPER PROTEKSI BRUTE-FORCE LOGIN ADMIN (FILE-LOCKED CACHE, 0 MIGRASI SQL)
+// =============================================================================
+
+if (!function_exists('admin_login_client_ip')) {
+    function admin_login_client_ip()
+    {
+        $candidates = [];
+        if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+            $candidates[] = trim((string) $_SERVER['HTTP_CF_CONNECTING_IP']);
+        }
+        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            foreach (explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']) as $part) {
+                $candidates[] = trim($part);
+            }
+        }
+        if (!empty($_SERVER['HTTP_X_REAL_IP'])) {
+            $candidates[] = trim((string) $_SERVER['HTTP_X_REAL_IP']);
+        }
+        if (!empty($_SERVER['REMOTE_ADDR'])) {
+            $candidates[] = trim((string) $_SERVER['REMOTE_ADDR']);
+        }
+
+        foreach ($candidates as $ip) {
+            if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP)) {
+                return $ip;
+            }
+        }
+        return '0.0.0.0';
+    }
+}
+
+if (!function_exists('admin_login_rl_dir')) {
+    function admin_login_rl_dir()
+    {
+        global $CACHE_PATH, $phpnux_root;
+        $candidates = [];
+        if (!empty($CACHE_PATH)) {
+            $candidates[] = rtrim((string) $CACHE_PATH, '/\\') . DIRECTORY_SEPARATOR . 'mobile_api_rl';
+        }
+        $root_dir     = !empty($phpnux_root) ? rtrim((string) $phpnux_root, '/\\') : dirname(__DIR__, 3);
+        $candidates[] = $root_dir . DIRECTORY_SEPARATOR . 'system' . DIRECTORY_SEPARATOR . 'cache' . DIRECTORY_SEPARATOR . 'mobile_api_rl';
+        $candidates[] = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'phpnuxbill_mobile_rl';
+
+        foreach ($candidates as $dir) {
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0750, true);
+            }
+            if (is_dir($dir) && is_writable($dir)) {
+                $ht = $dir . DIRECTORY_SEPARATOR . '.htaccess';
+                if (!is_file($ht)) {
+                    @file_put_contents($ht, "Order deny,allow\nDeny from all\n");
+                }
+                return $dir;
+            }
+        }
+        return '';
+    }
+}
+
+if (!function_exists('admin_login_rl_path')) {
+    function admin_login_rl_path($dir, $prefix, $raw_key)
+    {
+        return $dir . DIRECTORY_SEPARATOR . $prefix . '_' . hash('sha256', (string) $raw_key) . '.json';
+    }
+}
+
+if (!function_exists('admin_login_rl_read_state')) {
+    function admin_login_rl_read_state($path)
+    {
+        if (!is_file($path)) {
+            return ['count' => 0, 'first_at' => 0, 'locked_until' => 0, 'alert_sent' => false];
+        }
+        $raw  = @file_get_contents($path);
+        $data = is_string($raw) ? json_decode($raw, true) : null;
+        if (!is_array($data)) {
+            return ['count' => 0, 'first_at' => 0, 'locked_until' => 0, 'alert_sent' => false];
+        }
+        return [
+            'count'        => (int) ($data['count'] ?? 0),
+            'first_at'     => (int) ($data['first_at'] ?? 0),
+            'locked_until' => (int) ($data['locked_until'] ?? 0),
+            'alert_sent'   => !empty($data['alert_sent'])
+        ];
+    }
+}
+
+if (!function_exists('admin_login_rl_check')) {
+    function admin_login_rl_check($ip, $username)
+    {
+        $dir = admin_login_rl_dir();
+        if ($dir === '') {
+            return ['locked' => false, 'retry_after' => 0, 'scope' => ''];
+        }
+
+        $now       = time();
+        $user_key  = strtolower(trim((string) $username));
+        $user_file = admin_login_rl_path($dir, 'u', $ip . '|' . $user_key);
+        $ip_file   = admin_login_rl_path($dir, 'ip', $ip);
+
+        $u_state  = admin_login_rl_read_state($user_file);
+        $ip_state = admin_login_rl_read_state($ip_file);
+
+        $u_rem  = max(0, (int) $u_state['locked_until'] - $now);
+        $ip_rem = max(0, (int) $ip_state['locked_until'] - $now);
+
+        if ($u_rem > 0 || $ip_rem > 0) {
+            return [
+                'locked'      => true,
+                'retry_after' => max($u_rem, $ip_rem),
+                'scope'       => ($ip_rem >= $u_rem) ? 'ip' : 'account'
+            ];
+        }
+
+        return ['locked' => false, 'retry_after' => 0, 'scope' => ''];
+    }
+}
+
+if (!function_exists('admin_login_rl_bump_file')) {
+    function admin_login_rl_bump_file($path, $max_attempts, $window_sec, $lock_sec)
+    {
+        $now = time();
+        $fp  = @fopen($path, 'c+');
+        if (!$fp) {
+            return ['count' => 1, 'locked' => false, 'newly_locked' => false, 'retry_after' => 0];
+        }
+
+        $res = ['count' => 1, 'locked' => false, 'newly_locked' => false, 'retry_after' => 0];
+        if (@flock($fp, LOCK_EX)) {
+            $raw   = stream_get_contents($fp);
+            $state = is_string($raw) ? json_decode($raw, true) : null;
+            if (!is_array($state)) {
+                $state = ['count' => 0, 'first_at' => 0, 'locked_until' => 0, 'alert_sent' => false];
+            }
+
+            $locked_until = (int) ($state['locked_until'] ?? 0);
+            $first_at     = (int) ($state['first_at'] ?? 0);
+            $count        = (int) ($state['count'] ?? 0);
+            $alert_sent   = !empty($state['alert_sent']);
+
+            // Reset jendela hitung bila masa blokir lama sudah selesai atau jendela percobaan kedaluwarsa
+            if (($locked_until > 0 && $locked_until <= $now) || ($first_at > 0 && ($now - $first_at) > $window_sec)) {
+                $count        = 0;
+                $first_at     = 0;
+                $locked_until = 0;
+                $alert_sent   = false;
+            }
+
+            if ($first_at === 0) {
+                $first_at = $now;
+            }
+            $count++;
+
+            $newly_locked = false;
+            if ($count >= $max_attempts) {
+                if ($locked_until <= $now) {
+                    $locked_until = $now + $lock_sec;
+                }
+                if (!$alert_sent) {
+                    $newly_locked = true;
+                    $alert_sent   = true;
+                }
+            }
+
+            $new_state = [
+                'count'        => $count,
+                'first_at'     => $first_at,
+                'locked_until' => $locked_until,
+                'alert_sent'   => $alert_sent
+            ];
+
+            ftruncate($fp, 0);
+            rewind($fp);
+            fwrite($fp, json_encode($new_state));
+            fflush($fp);
+            @flock($fp, LOCK_UN);
+
+            $retry_after = max(0, $locked_until - $now);
+            $res         = [
+                'count'        => $count,
+                'locked'       => ($retry_after > 0),
+                'newly_locked' => $newly_locked,
+                'retry_after'  => $retry_after
+            ];
+        }
+        fclose($fp);
+        return $res;
+    }
+}
+
+if (!function_exists('admin_login_rl_record_failure')) {
+    function admin_login_rl_record_failure($ip, $username, $max_user_attempts = 5, $max_ip_attempts = 10, $window_sec = 900, $lock_sec = 900)
+    {
+        $dir = admin_login_rl_dir();
+        if ($dir === '') {
+            return [
+                'locked'             => false,
+                'newly_locked'       => false,
+                'retry_after'        => 0,
+                'remaining_attempts' => $max_user_attempts,
+                'count'              => 1,
+                'is_ip_wide'         => false
+            ];
+        }
+
+        $user_key  = strtolower(trim((string) $username));
+        $user_file = admin_login_rl_path($dir, 'u', $ip . '|' . $user_key);
+        $ip_file   = admin_login_rl_path($dir, 'ip', $ip);
+
+        $u_res  = admin_login_rl_bump_file($user_file, $max_user_attempts, $window_sec, $lock_sec);
+        $ip_res = admin_login_rl_bump_file($ip_file, $max_ip_attempts, $window_sec, $lock_sec);
+
+        // Pembersihan ringan berkala (2% peluang) agar file cache lama (>2 jam) tidak menumpuk
+        if (mt_rand(1, 50) === 1) {
+            $cutoff = time() - 7200;
+            foreach (glob($dir . DIRECTORY_SEPARATOR . '*.json') ?: [] as $f) {
+                if ((int) @filemtime($f) < $cutoff) {
+                    @unlink($f);
+                }
+            }
+        }
+
+        $is_locked    = $u_res['locked'] || $ip_res['locked'];
+        $newly_locked = $u_res['newly_locked'] || $ip_res['newly_locked'];
+        $retry_after  = max((int) $u_res['retry_after'], (int) $ip_res['retry_after']);
+        $remaining    = max(0, min($max_user_attempts - (int) $u_res['count'], $max_ip_attempts - (int) $ip_res['count']));
+
+        return [
+            'locked'             => $is_locked,
+            'newly_locked'       => $newly_locked,
+            'retry_after'        => $retry_after,
+            'remaining_attempts' => $remaining,
+            'count'              => $ip_res['locked'] ? (int) $ip_res['count'] : (int) $u_res['count'],
+            'is_ip_wide'         => (bool) $ip_res['locked']
+        ];
+    }
+}
+
+if (!function_exists('admin_login_rl_clear')) {
+    function admin_login_rl_clear($ip, $username)
+    {
+        $dir = admin_login_rl_dir();
+        if ($dir === '') {
+            return;
+        }
+        $user_key  = strtolower(trim((string) $username));
+        $user_file = admin_login_rl_path($dir, 'u', $ip . '|' . $user_key);
+        if (is_file($user_file)) {
+            @unlink($user_file);
+        }
+        // Reset counter IP hanya bila belum terkunci IP-wide
+        $ip_file  = admin_login_rl_path($dir, 'ip', $ip);
+        $ip_state = admin_login_rl_read_state($ip_file);
+        if (is_file($ip_file) && (int) $ip_state['locked_until'] <= time()) {
+            @unlink($ip_file);
+        }
+    }
+}
+
+if (!function_exists('admin_login_write_security_log')) {
+    function admin_login_write_security_log($admin_row, $ip, $description)
+    {
+        try {
+            $d              = ORM::for_table('tbl_logs')->create();
+            $d->date        = date('Y-m-d H:i:s');
+            $d->type        = is_array($admin_row) && !empty($admin_row['user_type']) ? (string) $admin_row['user_type'] : 'Security';
+            $d->description = (string) $description;
+            $d->userid      = is_array($admin_row) && !empty($admin_row['id']) ? (int) $admin_row['id'] : 0;
+            $d->ip          = (string) $ip;
+            $d->save();
+        } catch (Throwable $e) {
+        }
+    }
+}
+
+if (!function_exists('admin_login_notify_telegram_lock')) {
+    function admin_login_notify_telegram_lock($config, $username, $ip, $fail_count, $lock_minutes, $is_ip_wide)
+    {
+        if (empty($config['telegram_bot']) || empty($config['telegram_target_id'])) {
+            return;
+        }
+        if (!class_exists('Message') || !method_exists('Message', 'sendTelegram')) {
+            return;
+        }
+        $comp  = !empty($config['CompanyName']) ? $config['CompanyName'] : 'PHPNuxBill';
+        $scope = $is_ip_wide ? 'Blokir IP (Multi-Username)' : 'Blokir IP + Username';
+        $msg   = "⚠️ *PERINGATAN KEAMANAN LOGIN ADMIN*\n"
+            . "Server: {$comp}\n"
+            . "Username dicoba: `{$username}`\n"
+            . "IP Pengirim: `{$ip}`\n"
+            . "Gagal berturut-turut: {$fail_count}x\n"
+            . "Tindakan: {$scope} selama {$lock_minutes} menit\n"
+            . "Waktu: " . date('Y-m-d H:i:s');
+        try {
+            @Message::sendTelegram($msg);
+        } catch (Throwable $e) {
+        }
+    }
+}
+
+if (!function_exists('admin_login_is_en')) {
+    function admin_login_is_en()
+    {
+        return strtolower(trim((string) ($_SERVER['HTTP_X_APP_LANG'] ?? 'id'))) === 'en';
     }
 }
 
@@ -116,6 +423,25 @@ switch ($action) {
             ]);
         }
 
+        // Proteksi Brute-Force Login Admin (5x gagal per IP+Username atau 10x gagal per IP -> blokir 15 menit HTTP 429)
+        $client_ip = admin_login_client_ip();
+        $is_en     = admin_login_is_en();
+        $rl_check  = admin_login_rl_check($client_ip, $username);
+        if (!empty($rl_check['locked'])) {
+            $retry_sec = max(1, (int) $rl_check['retry_after']);
+            $retry_min = (int) ceil($retry_sec / 60);
+            if (!headers_sent()) {
+                header('Retry-After: ' . $retry_sec);
+            }
+            $lock_msg = $is_en
+                ? "Too many failed admin login attempts. Please try again in {$retry_min} minute(s)."
+                : "Terlalu banyak percobaan login Admin gagal. Silakan coba lagi dalam {$retry_min} menit.";
+            api_out(false, $lock_msg, [
+                'locked'      => true,
+                'retry_after' => $retry_sec
+            ], 429);
+        }
+
         // Selaras Admin.php: seluruh level staf (SuperAdmin, Admin, Report, Agent, Sales) tetap dapat login saat Maintenance
         if (function_exists('run_hook')) {
             try {
@@ -125,22 +451,64 @@ switch ($action) {
         }
         $admin = ORM::for_table('tbl_users')->where('username', $username)->find_one();
         if (!$admin || !check_user_password($password, $admin['password'])) {
+            $adm_arr_log = $admin ? $admin->as_array() : null;
             if ($admin) {
-                write_admin_log($admin->as_array(), $username . ' ' . (class_exists('Lang') ? Lang::T('Failed Login') : 'Failed Login'));
+                write_admin_log($adm_arr_log, $username . ' ' . (class_exists('Lang') ? Lang::T('Failed Login') : 'Failed Login'));
+            } else {
+                admin_login_write_security_log(null, $client_ip, "[Mobile API] Failed Admin Login (unknown user): {$username}");
             }
-            api_out(false, class_exists('Lang') ? Lang::T('Invalid Username or Password') : 'Username atau Password Admin salah.', null, 401);
+
+            $rl_fail = admin_login_rl_record_failure($client_ip, $username, 5, 10, 900, 900);
+            if (!empty($rl_fail['locked'])) {
+                $retry_sec = max(1, (int) $rl_fail['retry_after']);
+                $retry_min = (int) ceil($retry_sec / 60);
+                if (!empty($rl_fail['newly_locked'])) {
+                    $scope_txt = !empty($rl_fail['is_ip_wide']) ? 'IP-wide' : 'IP+Username';
+                    admin_login_write_security_log(
+                        $adm_arr_log,
+                        $client_ip,
+                        "[Mobile API] Admin Login diblokir {$retry_min} menit ({$scope_txt}, {$rl_fail['count']}x gagal): {$username}"
+                    );
+                    admin_login_notify_telegram_lock($config, $username, $client_ip, (int) $rl_fail['count'], $retry_min, !empty($rl_fail['is_ip_wide']));
+                }
+                if (!headers_sent()) {
+                    header('Retry-After: ' . $retry_sec);
+                }
+                $lock_msg = $is_en
+                    ? "Too many failed admin login attempts. Login is temporarily locked for {$retry_min} minute(s)."
+                    : "Terlalu banyak percobaan login Admin gagal. Akses login dikunci sementara selama {$retry_min} menit.";
+                api_out(false, $lock_msg, [
+                    'locked'      => true,
+                    'retry_after' => $retry_sec
+                ], 429);
+            }
+
+            $base_err  = $is_en
+                ? 'Invalid Admin Username or Password.'
+                : 'Username atau Password Admin salah.';
+            $remaining = (int) ($rl_fail['remaining_attempts'] ?? 0);
+            if ($remaining > 0 && $remaining <= 2) {
+                $base_err .= $is_en
+                    ? " ({$remaining} attempt(s) remaining before temporary lock)"
+                    : " (Sisa {$remaining} percobaan sebelum dikunci sementara)";
+            }
+            api_out(false, $base_err, ['remaining_attempts' => $remaining], 401);
         }
         if (!empty($admin['status']) && $admin['status'] !== 'Active') {
             api_out(false, 'Akun Admin sedang dinonaktifkan (' . $admin['status'] . ').', null, 403);
         }
+
+        // Login berhasil -> bersihkan catatan kegagalan rate-limit untuk IP + username ini
+        admin_login_rl_clear($client_ip, $username);
+
         // Jangan panggil Admin::setCookie() saat login API native agar tidak menimpa tbl_users.login_token
         // yang akan menendang sesi Web Browser saat single_session = yes (Admin::setCookie khusus di webview_sso)
         $_SESSION['aid']   = $admin['id'];
         $admin->last_login = date('Y-m-d H:i:s');
         $admin->save();
         write_admin_log($admin->as_array(), $username . ' ' . (class_exists('Lang') ? Lang::T('Login Successful') : 'Login Successful'));
-        $token               = create_native_token('a', $admin['id'], $api_secret);
-        $adm_arr             = $admin->as_array();
+        $token                = create_native_token('a', $admin['id'], $api_secret);
+        $adm_arr              = $admin->as_array();
         $adm_arr['photo_url'] = admin_resolve_photo_url($adm_arr);
         unset($adm_arr['password']);
 
