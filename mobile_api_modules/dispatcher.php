@@ -5,7 +5,7 @@
  * Dipanggil melalui gerbang resmi system/api.php?r=plugin/mobile_api
  **/
 
-global $config, $_c, $admin, $user, $ui, $routes, $_app_stage, $root_path, $lan_file, $_L, $DEVICE_PATH, $PAYMENTGATEWAY_PATH, $UPLOAD_PATH, $CACHE_PATH, $PLUGIN_PATH, $isApi, $zero, $isChangePlan, $phpnux_root, $api_secret;
+global $config, $_c, $admin, $user, $ui, $routes, $_app_stage, $root_path, $lan_file, $_L, $DEVICE_PATH, $PAYMENTGATEWAY_PATH, $UPLOAD_PATH, $CACHE_PATH, $PLUGIN_PATH, $WIDGET_PATH, $isApi, $zero, $isChangePlan, $phpnux_root, $api_secret;
 
 $isApi = true;
 
@@ -127,24 +127,32 @@ try {
             require __DIR__ . '/core_services_vouchers.php';
             break;
 
-        // 4. Modul Paket Internet & Bandwidth
+        // 4. Modul Paket Internet, Bandwidth & Daftar Device Driver (system/devices/)
         case 'admin_plans':
         case 'admin_plan_save':
         case 'admin_plan_delete':
         case 'admin_plan_sync':
+        case 'admin_devices':
+        case 'devices':
         case 'admin_bandwidths':
         case 'admin_bandwidth_save':
         case 'admin_bandwidth_delete':
             require __DIR__ . '/core_plans_bandwidth.php';
             break;
 
-        // 5. Modul Jaringan, Router, IP Pool & MikroTik Live Monitor
+        // 5. Modul Jaringan, Router, IP Pool, Port Pool, ODP & MikroTik Live Monitor
         case 'admin_routers':
         case 'admin_router_save':
         case 'admin_router_delete':
         case 'admin_pools':
         case 'admin_pool_save':
         case 'admin_pool_delete':
+        case 'admin_port_pools':
+        case 'admin_port_pool_save':
+        case 'admin_port_pool_delete':
+        case 'admin_odps':
+        case 'admin_odp_save':
+        case 'admin_odp_delete':
         case 'mikrotik_live':
         case 'admin_router_status':
         case 'online_users':
@@ -161,9 +169,11 @@ try {
             require __DIR__ . '/core_network_mikrotik.php';
             break;
 
-        // 6. Modul Laporan Keuangan, Kirim Pesan Broadcast & Halaman Statis
+        // 6. Modul Laporan Keuangan, Kirim Pesan Broadcast, Riwayat Pesan & Halaman Statis
         case 'admin_reports':
         case 'admin_send_message':
+        case 'admin_message_logs':
+        case 'message_logs':
         case 'pages':
         case 'admin_pages':
         case 'page_save':
@@ -171,12 +181,18 @@ try {
             require __DIR__ . '/core_reports_messages.php';
             break;
 
-        // 7. Modul Pengaturan Sistem, Lokalisasi, Maintenance, Notifikasi, Staf, DB & Log
+        // 7. Modul Pengaturan Sistem, Lokalisasi, Maintenance, Notifikasi, Widgets, Staf, DB & Log
         case 'admin_settings':
         case 'admin_settings_save':
         case 'admin_test_notif':
         case 'admin_notifications_get':
         case 'admin_notifications_save':
+        case 'admin_widgets':
+        case 'admin_widget_save':
+        case 'admin_widget_toggle':
+        case 'admin_widget_reorder':
+        case 'admin_widget_delete':
+        case 'admin_widget_structure_save':
         case 'admin_db_status':
         case 'admin_db_backup':
         case 'admin_staff_list':
