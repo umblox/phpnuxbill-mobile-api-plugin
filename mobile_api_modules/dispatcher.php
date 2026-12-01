@@ -93,7 +93,7 @@ if (!empty($_REQUEST['action'])) {
 
 try {
     switch ($action) {
-        // 1. Modul Auth, SSO WebView & Dashboard Admin
+        // 1. Modul Auth, SSO WebView, Dashboard Admin & Lightweight Sync Pulse
         case 'auth':
         case 'admin_login':
         case 'customer_login':
@@ -101,6 +101,7 @@ try {
         case 'admin_webview_sso':
         case 'admin_dashboard':
         case 'dashboard_extras':
+        case 'admin_dashboard_pulse':
             require __DIR__ . '/core_auth_dashboard.php';
             break;
 
