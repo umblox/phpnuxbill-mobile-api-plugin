@@ -194,7 +194,6 @@ if (!function_exists('admin_login_rl_bump_file')) {
             $count        = (int) ($state['count'] ?? 0);
             $alert_sent   = !empty($state['alert_sent']);
 
-            // Reset jendela hitung bila masa blokir lama sudah selesai atau jendela percobaan kedaluwarsa
             if (($locked_until > 0 && $locked_until <= $now) || ($first_at > 0 && ($now - $first_at) > $window_sec)) {
                 $count        = 0;
                 $first_at     = 0;
@@ -266,7 +265,6 @@ if (!function_exists('admin_login_rl_record_failure')) {
         $u_res  = admin_login_rl_bump_file($user_file, $max_user_attempts, $window_sec, $lock_sec);
         $ip_res = admin_login_rl_bump_file($ip_file, $max_ip_attempts, $window_sec, $lock_sec);
 
-        // Pembersihan ringan berkala (2% peluang) agar file cache lama (>2 jam) tidak menumpuk
         if (mt_rand(1, 50) === 1) {
             $cutoff = time() - 7200;
             foreach (glob($dir . DIRECTORY_SEPARATOR . '*.json') ?: [] as $f) {
@@ -304,7 +302,6 @@ if (!function_exists('admin_login_rl_clear')) {
         if (is_file($user_file)) {
             @unlink($user_file);
         }
-        // Reset counter IP hanya bila belum terkunci IP-wide
         $ip_file  = admin_login_rl_path($dir, 'ip', $ip);
         $ip_state = admin_login_rl_read_state($ip_file);
         if (is_file($ip_file) && (int) $ip_state['locked_until'] <= time()) {
@@ -374,7 +371,6 @@ switch ($action) {
         $password = (string) _post('password');
 
         if ($role === 'customer') {
-            // Selaras system/controllers/login.php: blokir login pelanggan saat Mode Maintenance aktif (HTTP 503 JSON)
             enforce_customer_maintenance_gate(true);
         }
 
@@ -442,7 +438,6 @@ switch ($action) {
             ], 429);
         }
 
-        // Selaras Admin.php: seluruh level staf (SuperAdmin, Admin, Report, Agent, Sales) tetap dapat login saat Maintenance
         if (function_exists('run_hook')) {
             try {
                 @run_hook('admin_login');
@@ -498,11 +493,8 @@ switch ($action) {
             api_out(false, 'Akun Admin sedang dinonaktifkan (' . $admin['status'] . ').', null, 403);
         }
 
-        // Login berhasil -> bersihkan catatan kegagalan rate-limit untuk IP + username ini
         admin_login_rl_clear($client_ip, $username);
 
-        // Jangan panggil Admin::setCookie() saat login API native agar tidak menimpa tbl_users.login_token
-        // yang akan menendang sesi Web Browser saat single_session = yes (Admin::setCookie khusus di webview_sso)
         $_SESSION['aid']   = $admin['id'];
         $admin->last_login = date('Y-m-d H:i:s');
         $admin->save();
@@ -536,7 +528,6 @@ switch ($action) {
         $GLOBALS['MOBILE_API_OUTPUT_SENT'] = true;
         $token  = get_req_token();
         $target = trim((string) (_req('redirect') ?: (_req('target') ?: 'dashboard')));
-        // Pastikan sesi PHP aktif saat diakses melalui gerbang system/api.php (yang tidak memanggil session_start)
         if (session_status() !== PHP_SESSION_ACTIVE && !headers_sent()) {
             @session_start();
         }
@@ -592,7 +583,6 @@ switch ($action) {
         $yr     = date('Y');
         $months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-        // Lingkup ID staf untuk Agent (diri sendiri + Sales di bawahnya) atau Sales (diri sendiri)
         $scoped_staff_ids = [];
         if ($is_agent) {
             $scoped_staff_ids[] = (int) $admin['id'];
@@ -603,7 +593,7 @@ switch ($action) {
             $scoped_staff_ids[] = (int) $admin['id'];
         }
 
-        // 1. Pendapatan (Penuh untuk SuperAdmin/Admin/Report; lingkup penjualan sendiri untuk Agent/Sales)
+        // 1. Pendapatan
         $q_today = ORM::for_table('tbl_transactions')
             ->where('recharged_on', $today)
             ->where_not_equal('method', 'Customer - Balance')
@@ -627,7 +617,7 @@ switch ($action) {
         $c_all = (int) ORM::for_table('tbl_customers')->count();
         $cb    = $can_finance ? (float) (ORM::for_table('tbl_customers')->sum('balance') ?: 0) : 0.0;
 
-        // 2. Rincian Pelanggan Aktif berdasarkan tipe layanan (Hotspot / PPPoE / VPN)
+        // 2. Rincian Pelanggan Aktif berdasarkan tipe layanan
         $active_hotspot = 0;
         $active_pppoe   = 0;
         $active_vpn     = 0;
@@ -684,7 +674,7 @@ switch ($action) {
             $sales[] = ['month' => $months[$m - 1], 'total' => $sales_map[$m]];
         }
 
-        // 4. Stok Voucher & Pelanggan Aktif per Paket (tersaring per lingkup Agent/Sales)
+        // 4. Stok Voucher & Pelanggan Aktif per Paket
         $v_unused_map = [];
         $v_used_map   = [];
         $ur_act_map   = [];
@@ -727,7 +717,7 @@ switch ($action) {
             ];
         }
 
-        // 5. Antrean Payment Gateway Tertunda (khusus SuperAdmin/Admin)
+        // 5. Antrean Payment Gateway Tertunda
         $unpaid_cnt = 0;
         if ($is_full) {
             $pending_pgs = ORM::for_table('tbl_payment_gateway')->where('status', 1)->order_by_desc('id')->limit(30)->find_many();
@@ -737,7 +727,7 @@ switch ($action) {
             $unpaid_cnt = (int) ORM::for_table('tbl_payment_gateway')->where('status', 1)->count();
         }
 
-        // 6. Log Aktivitas Terbaru (khusus SuperAdmin/Admin, sesuai widget activity_log.php)
+        // 6. Log Aktivitas Terbaru
         $recent_logs = [];
         if ($is_full) {
             try {
@@ -828,6 +818,94 @@ switch ($action) {
                 ->limit(15)
                 ->find_array(),
             'recent_logs' => $recent_logs
+        ]);
+        break;
+
+    // =========================================================================
+    // 4. LIGHTWEIGHT PULSE CHECK BERANDA ADMIN (DETEKSI TRANSAKSI LINTAS DEVICE)
+    // =========================================================================
+    case 'admin_dashboard_pulse':
+        $admin       = require_admin_session($api_secret);
+        $user_type   = (string) ($admin['user_type'] ?: 'Admin');
+        $is_full     = in_array($user_type, ['SuperAdmin', 'Admin'], true);
+        $can_finance = in_array($user_type, ['SuperAdmin', 'Admin', 'Report'], true);
+        $is_agent    = ($user_type === 'Agent');
+        $is_sales    = ($user_type === 'Sales');
+        $today       = date('Y-m-d');
+
+        $scoped_staff_ids = [];
+        if ($is_agent) {
+            $scoped_staff_ids[] = (int) $admin['id'];
+            foreach (ORM::for_table('tbl_users')->select('id')->where('root', $admin['id'])->find_array() as $s) {
+                $scoped_staff_ids[] = (int) $s['id'];
+            }
+        } elseif ($is_sales) {
+            $scoped_staff_ids[] = (int) $admin['id'];
+        }
+
+        $tx_sig = '0:0:0';
+        $ur_sig = '0:0:0:0::';
+        $cu_sig = '0:0:0';
+        $pg_sig = '0:0';
+        $vc_sig = '0:0';
+        $lg_sig = '0';
+
+        try {
+            $db = ORM::get_db();
+
+            // 1. Transaksi terbaru (mendeteksi recharge/deposit dari Web, APK Pelanggan, maupun Admin lain)
+            if (!empty($scoped_staff_ids)) {
+                $ph   = implode(',', array_fill(0, count($scoped_staff_ids), '?'));
+                $stTx = $db->prepare("SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(SUM(CASE WHEN recharged_on = ? AND method != 'Customer - Balance' AND method NOT LIKE 'Recharge Balance%' THEN price ELSE 0 END), 0) AS today_sum FROM tbl_transactions WHERE admin_id IN ({$ph})");
+                $stTx->execute(array_merge([$today], $scoped_staff_ids));
+            } else {
+                $stTx = $db->prepare("SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(SUM(CASE WHEN recharged_on = ? AND method != 'Customer - Balance' AND method NOT LIKE 'Recharge Balance%' THEN price ELSE 0 END), 0) AS today_sum FROM tbl_transactions");
+                $stTx->execute([$today]);
+            }
+            $rTx    = $stTx->fetch(PDO::FETCH_ASSOC) ?: [];
+            $tx_sig = (int) ($rTx['cnt'] ?? 0) . ':' . (int) ($rTx['max_id'] ?? 0) . ':' . round((float) ($rTx['today_sum'] ?? 0), 2);
+
+            // 2. Layanan aktif / expired (mendeteksi perubahan status, perpanjangan, atau hapus layanan)
+            $rUr    = $db->query("SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN status = 'on' THEN 1 ELSE 0 END), 0) AS on_cnt, COALESCE(SUM(CASE WHEN status = 'off' THEN 1 ELSE 0 END), 0) AS off_cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(MAX(CONCAT(recharged_on, ' ', recharged_time)), '') AS last_rech, COALESCE(MAX(expiration), '') AS max_exp FROM tbl_user_recharges")->fetch(PDO::FETCH_ASSOC) ?: [];
+            $ur_sig = (int) ($rUr['cnt'] ?? 0) . ':' . (int) ($rUr['on_cnt'] ?? 0) . ':' . (int) ($rUr['off_cnt'] ?? 0) . ':' . (int) ($rUr['max_id'] ?? 0) . ':' . (string) ($rUr['last_rech'] ?? '') . ':' . (string) ($rUr['max_exp'] ?? '');
+
+            // 3. Pelanggan & total saldo
+            $rCu    = $db->query("SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(SUM(balance), 0) AS sum_bal FROM tbl_customers")->fetch(PDO::FETCH_ASSOC) ?: [];
+            $cu_sig = (int) ($rCu['cnt'] ?? 0) . ':' . (int) ($rCu['max_id'] ?? 0) . ':' . ($can_finance ? round((float) ($rCu['sum_bal'] ?? 0), 2) : '0');
+
+            // 4. Stok voucher
+            if (!empty($scoped_staff_ids)) {
+                $ph   = implode(',', array_fill(0, count($scoped_staff_ids), '?'));
+                $stVc = $db->prepare("SELECT COALESCE(SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END), 0) AS unused_cnt, COALESCE(MAX(id), 0) AS max_id FROM tbl_voucher WHERE generated_by IN ({$ph})");
+                $stVc->execute($scoped_staff_ids);
+                $rVc = $stVc->fetch(PDO::FETCH_ASSOC) ?: [];
+            } else {
+                $rVc = $db->query("SELECT COALESCE(SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END), 0) AS unused_cnt, COALESCE(MAX(id), 0) AS max_id FROM tbl_voucher")->fetch(PDO::FETCH_ASSOC) ?: [];
+            }
+            $vc_sig = (int) ($rVc['unused_cnt'] ?? 0) . ':' . (int) ($rVc['max_id'] ?? 0);
+
+            // 5. Antrean Payment Gateway & Log terbaru (khusus SuperAdmin/Admin)
+            if ($is_full) {
+                $rPg    = $db->query("SELECT COUNT(*) AS unpaid_cnt, COALESCE(MAX(id), 0) AS max_id FROM tbl_payment_gateway WHERE status = 1")->fetch(PDO::FETCH_ASSOC) ?: [];
+                $pg_sig = (int) ($rPg['unpaid_cnt'] ?? 0) . ':' . (int) ($rPg['max_id'] ?? 0);
+
+                $rLg    = $db->query("SELECT COALESCE(MAX(id), 0) AS max_id FROM tbl_logs")->fetch(PDO::FETCH_ASSOC) ?: [];
+                $lg_sig = (string) (int) ($rLg['max_id'] ?? 0);
+            }
+        } catch (Throwable $e) {
+        }
+
+        $cfg_sig = (is_maintenance_mode_active($config) ? '1' : '0')
+            . ':' . (is_maintenance_force_logout($config) ? '1' : '0')
+            . ':' . trim((string) ($config['CompanyName'] ?? ''))
+            . ':' . trim((string) ($config['currency_code'] ?? ''))
+            . ':' . $today;
+
+        $signature = sha1($user_type . '|' . $tx_sig . '|' . $ur_sig . '|' . $cu_sig . '|' . $vc_sig . '|' . $pg_sig . '|' . $lg_sig . '|' . $cfg_sig);
+
+        api_out(true, 'OK', [
+            'signature'   => $signature,
+            'server_time' => time()
         ]);
         break;
 }
